@@ -1,0 +1,31 @@
+[project]
+name = "humanoid-imitation-mvp"
+version = "0.1.0"
+description = "Real-time human-to-humanoid upper-body and hand motion imitation from a single webcam using MediaPipe and MuJoCo (Unitree G1)"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "mediapipe>=0.10.14",
+    "mujoco>=3.2.0",
+    "numpy>=1.26.0,<2.3.0",
+    "opencv-python>=4.9.0",
+    "scipy>=1.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+humanoid-imitate = "imitation.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/imitation"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
