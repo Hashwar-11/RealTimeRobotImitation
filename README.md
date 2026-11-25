@@ -68,3 +68,4 @@ uv run humanoid-imitate --synthetic --headless --max-frames 150 --output-video o
 ```bash
 uv run pytest -v
 ```
+# RealTimeRobotImitation
