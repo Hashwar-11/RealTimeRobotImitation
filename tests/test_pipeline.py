@@ -140,12 +140,16 @@ def test_g1_retargeter_ik_and_hand_curl() -> None:
 
     idx_l_index = retargeter.joint_names.index("left_hand_index_0_joint")
     idx_r_index = retargeter.joint_names.index("right_hand_index_0_joint")
-    # Left index curls negative; right index curls positive
+    idx_l_ring = retargeter.joint_names.index("left_hand_ring_0_joint")
+    idx_r_pinky = retargeter.joint_names.index("right_hand_pinky_0_joint")
+    # Left fingers curl negative; right fingers curl positive
     assert res_closed.q_controlled[idx_l_index] < res_open.q_controlled[idx_l_index] - 0.5
     assert res_closed.q_controlled[idx_r_index] > res_open.q_controlled[idx_r_index] + 0.5
+    assert res_closed.q_controlled[idx_l_ring] < res_open.q_controlled[idx_l_ring] - 0.5
+    assert res_closed.q_controlled[idx_r_pinky] > res_open.q_controlled[idx_r_pinky] + 0.5
 
-    assert len(LEFT_HAND_JOINTS) == 7
-    assert len(RIGHT_HAND_JOINTS) == 7
+    assert len(LEFT_HAND_JOINTS) == 11
+    assert len(RIGHT_HAND_JOINTS) == 11
     sim.close()
 
 
@@ -168,7 +172,7 @@ def test_g1_offscreen_render_and_synthetic_cli(tmp_path: Path) -> None:
     assert out_npz.exists()
 
     data = np.load(out_npz, allow_pickle=False)
-    assert data["q_actual"].shape == (12, 31)
+    assert data["q_actual"].shape == (12, 39)
     assert data["human_pose_3d"].shape == (12, 33, 3)
 
 

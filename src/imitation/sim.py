@@ -54,6 +54,9 @@ class UnitreeG1Simulator:
         self.data = mujoco.MjData(self.model)
         self.render_width = int(render_width)
         self.render_height = int(render_height)
+        # Render internally at 75% resolution and upscale for ~2x faster CPU/EGL offscreen rendering
+        self._internal_w = max(int(round(self.render_width * 0.75)), 160)
+        self._internal_h = max(int(round(self.render_height * 0.75)), 120)
 
         # Initialize standing base pose
         self._base_qpos = np.zeros(self.model.nq, dtype=np.float64)
@@ -112,8 +115,8 @@ class UnitreeG1Simulator:
         if self._renderer is None:
             self._renderer = mujoco.Renderer(
                 self.model,
-                height=self.render_height,
-                width=self.render_width,
+                height=self._internal_h,
+                width=self._internal_w,
             )
         self._renderer.update_scene(
             self.data,
@@ -121,7 +124,11 @@ class UnitreeG1Simulator:
             scene_option=self._scene_option,
         )
         rgb = self._renderer.render()
-        return rgb[:, :, ::-1].copy()
+        bgr = rgb[:, :, ::-1]
+        if (self._internal_w, self._internal_h) != (self.render_width, self.render_height):
+            import cv2
+            return cv2.resize(bgr, (self.render_width, self.render_height), interpolation=cv2.INTER_LINEAR)
+        return bgr.copy()
 
     def close(self) -> None:
         if self._renderer is not None:

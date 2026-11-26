@@ -1,6 +1,6 @@
-# Real-Time Human-to-Humanoid Motion Imitation (Unitree G1)
+# Real-Time Human-to-Humanoid Motion Imitation (Revo 5-Finger Hand)
 
-Single-webcam **upper-body + Dex3-1 hand** real-time imitation pipeline targeting the **Unitree G1 (29-DoF + 14-DoF hands)** in **MuJoCo**, built with MediaPipe Tasks, One-Euro temporal smoothing, damped least-squares Jacobian IK, and kinematic safety limits.
+Single-webcam **upper-body + Revo 5-finger dexterous hand** real-time imitation pipeline targeting a **39-DoF controlled humanoid (3-DoF waist + 14-DoF arms + 22-DoF 5-finger hands)** in **MuJoCo**, built with MediaPipe Tasks, dual-stage One-Euro temporal smoothing, temporally-regularized Jacobian IK, and kinematic safety limits.
 
 ## Architecture
 
@@ -9,22 +9,22 @@ Webcam / Video (OpenCV)
   ↓
 MediaPipe Tasks (PoseLandmarker 33-pt 3D + HandLandmarker 21-pt 3D x2)
   ↓
-Body-Space Frame Normalization + Unitree G1 Arm Scaling
+3D Landmark One-Euro Smoothing + Gravity-Stabilized Body Frame Normalization
   ↓
-Damped Least-Squares MuJoCo Jacobian IK (4-DoF arms) + Waist/Wrist/Dex3 Finger Retargeting (31 DoF total)
+Temporally-Regularized MuJoCo Jacobian IK (4-DoF arms) + Waist/Wrist/Revo 5-Finger Retargeting (39 DoF total)
   ↓
-One-Euro Smoothing + Safety Filter (Joint Limits, Velocity & Acceleration Clamping)
+One-Euro Joint Smoothing + Deadband + Safety Filter (Joint Limits, Velocity & Acceleration Clamping)
   ↓
-MuJoCo Unitree G1 Simulation + Side-by-Side Live HUD (FPS, Latency, IK Error, Limit Warnings)
+MuJoCo Humanoid Simulation + Side-by-Side Live HUD (FPS, Latency, IK Error, Limit Warnings)
   ↓
 Optional `.npz` Synchronized Trajectory Dataset Export (for Phase 2 Kaggle Residual-Correction Training)
 ```
 
-## Controlled Unitree G1 Joints (31 DoF)
+## Controlled Humanoid Joints (39 DoF)
 
 - **Waist / Torso (3 DoF):** `waist_yaw`, `waist_roll`, `waist_pitch`
 - **Arms (14 DoF):** bilateral `shoulder_pitch`, `shoulder_roll`, `shoulder_yaw`, `elbow`, `wrist_roll`, `wrist_pitch`, `wrist_yaw`
-- **Dex3-1 Hands (14 DoF):** bilateral `thumb_0/1/2`, `index_0/1`, `middle_0/1`
+- **Revo 5-Finger Hands (22 DoF / 11 per hand):** bilateral `thumb_0/1/2`, `index_0/1`, `middle_0/1`, `ring_0/1`, `pinky_0/1`
 
 ## Quick Start
 

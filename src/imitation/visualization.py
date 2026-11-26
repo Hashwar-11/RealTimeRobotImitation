@@ -136,7 +136,7 @@ def compose_side_by_side(
     )
     rec_tag = "  |  [REC]" if recording else ""
     line2 = (
-        f"Unitree G1 (31 DoF Upper+Dex3)  |  Mode: {mode_str}  |  "
+        f"Revo 5-Finger Humanoid (39 DoF)  |  Mode: {mode_str}  |  "
         f"Cam: {camera_preset}  |  {hands_status}  |  "
         f"Keys: [c]am [m]irror [r]ecord [q]uit{rec_tag}"
     )
@@ -145,7 +145,7 @@ def compose_side_by_side(
     # Panel labels
     cv2.putText(body, "HUMAN (Webcam + MediaPipe)", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (240, 245, 255), 2, cv2.LINE_AA)
     robot_x0 = human_resized.shape[1] + 18
-    cv2.putText(body, "HUMANOID (Unitree G1 MuJoCo)", (robot_x0, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (240, 245, 255), 2, cv2.LINE_AA)
+    cv2.putText(body, "HUMANOID (Revo 5-Finger MuJoCo)", (robot_x0, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (240, 245, 255), 2, cv2.LINE_AA)
 
     # Warning badges (Joint Limits & Occlusion)
     y_warn = target_h - 18

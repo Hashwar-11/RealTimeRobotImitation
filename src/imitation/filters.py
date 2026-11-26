@@ -20,8 +20,8 @@ class OneEuroFilter:
 
     def __init__(
         self,
-        min_cutoff: float = 1.5,
-        beta: float = 0.05,
+        min_cutoff: float = 0.85,
+        beta: float = 0.04,
         d_cutoff: float = 1.0,
     ) -> None:
         self.min_cutoff = float(min_cutoff)
@@ -76,18 +76,19 @@ class SafetyReport:
 
 
 class JointSafetyFilter:
-    """Enforces joint position limits, velocity limits, acceleration limits, and smoothing."""
+    """Enforces joint position limits, velocity limits, acceleration limits, deadband, and smoothing."""
 
     def __init__(
         self,
         joint_names: list[str],
         lower_limits: np.ndarray,
         upper_limits: np.ndarray,
-        max_velocity: float = 6.0,
-        max_acceleration: float = 45.0,
+        max_velocity: float = 5.0,
+        max_acceleration: float = 35.0,
         margin_rad: float = 0.02,
-        min_cutoff: float = 2.0,
-        beta: float = 0.15,
+        min_cutoff: float = 1.15,
+        beta: float = 0.25,
+        deadband_rad: float = 0.0025,
     ) -> None:
         self.joint_names = list(joint_names)
         self.lower = np.asarray(lower_limits, dtype=np.float64)
@@ -101,7 +102,8 @@ class JointSafetyFilter:
 
         self.max_velocity = float(max_velocity)
         self.max_acceleration = float(max_acceleration)
-        self._one_euro = OneEuroFilter(min_cutoff=min_cutoff, beta=beta, d_cutoff=1.5)
+        self.deadband_rad = float(deadband_rad)
+        self._one_euro = OneEuroFilter(min_cutoff=min_cutoff, beta=beta, d_cutoff=1.0)
         self._prev_q: np.ndarray | None = None
         self._prev_v: np.ndarray | None = None
         self._prev_t: float | None = None
@@ -141,6 +143,11 @@ class JointSafetyFilter:
 
         dt = max(float(timestamp) - self._prev_t, 1e-4)
         self._prev_t = float(timestamp)
+
+        # Suppress micro-tremor below deadband threshold when stationary
+        delta = q_filtered - self._prev_q
+        stationary_mask = np.abs(delta) < self.deadband_rad
+        q_filtered = np.where(stationary_mask, self._prev_q, q_filtered)
 
         v_desired = (q_filtered - self._prev_q) / dt
         dv = v_desired - self._prev_v

@@ -7,6 +7,7 @@ from datetime import datetime
 import math
 import os
 from pathlib import Path
+import threading
 import time
 import cv2
 import numpy as np
@@ -30,13 +31,17 @@ from imitation.perception import (
     MIDDLE_PIP,
     MIDDLE_TIP,
     NOSE,
+    PINKY_DIP,
     PINKY_MCP,
+    PINKY_PIP,
+    PINKY_TIP,
     RIGHT_ELBOW,
     RIGHT_HIP,
     RIGHT_INDEX,
     RIGHT_PINKY,
     RIGHT_SHOULDER,
     RIGHT_WRIST,
+    RING_DIP,
     RING_MCP,
     RING_PIP,
     RING_TIP,
@@ -54,7 +59,7 @@ from imitation.visualization import compose_side_by_side, draw_skeleton_overlay
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SCENE_XML = PROJECT_ROOT / "assets" / "unitree_g1" / "scene_with_hands.xml"
+DEFAULT_SCENE_XML = PROJECT_ROOT / "assets" / "unitree_g1" / "scene_with_revo_hands.xml"
 DEFAULT_POSE_MODEL = PROJECT_ROOT / "assets" / "models" / "pose_landmarker_full.task"
 DEFAULT_HAND_MODEL = PROJECT_ROOT / "assets" / "models" / "hand_landmarker.task"
 
@@ -84,8 +89,8 @@ def _make_synthetic_hand(side: str, curl: float) -> HandObservation:
 
     build_finger(INDEX_MCP, INDEX_PIP, INDEX_DIP, INDEX_TIP, curl)
     build_finger(MIDDLE_MCP, MIDDLE_PIP, MIDDLE_DIP, MIDDLE_TIP, curl)
-    pts[RING_PIP] = pts[RING_MCP] + np.array([0.0, -math.cos(curl * 1.2), math.sin(curl * 1.2)]) * 0.035
-    pts[RING_TIP] = pts[RING_PIP] + np.array([0.0, -math.cos(curl * 2.2), math.sin(curl * 2.2)]) * 0.035
+    build_finger(RING_MCP, RING_PIP, RING_DIP, RING_TIP, curl)
+    build_finger(PINKY_MCP, PINKY_PIP, PINKY_DIP, PINKY_TIP, curl)
 
     # Thumb
     pts[THUMB_CMC] = [0.03 * sign, -0.025, 0.005]
@@ -179,6 +184,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hand-model", type=Path, default=DEFAULT_HAND_MODEL)
     parser.add_argument("--no-hands", action="store_true", help="Disable MediaPipe hand tracking.")
     parser.add_argument(
+        "--hand-stride",
+        type=int,
+        default=3,
+        help="Run hand landmark detection every Nth frame to reduce CPU latency (default: 3).",
+    )
+    parser.add_argument(
         "--no-mirror-robot",
         action="store_true",
         help="Use anatomical left=left mapping instead of mirror mode.",
@@ -219,6 +230,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _LatestCameraReader:
+    """Continuously drains a live webcam in a background thread so old buffered frames are dropped."""
+
+    def __init__(self, cap: cv2.VideoCapture) -> None:
+        self._cap = cap
+        self._lock = threading.Lock()
+        self._frame: np.ndarray | None = None
+        self._ok = False
+        self._stopped = False
+        ok, frame = self._cap.read()
+        if ok:
+            self._ok = True
+            self._frame = frame
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stopped:
+            ok, frame = self._cap.read()
+            with self._lock:
+                self._ok = ok
+                if ok:
+                    self._frame = frame
+            if not ok:
+                break
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        with self._lock:
+            return self._ok, (None if self._frame is None else self._frame.copy())
+
+    def release(self) -> None:
+        self._stopped = True
+        self._thread.join(timeout=0.5)
+        self._cap.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
 
@@ -230,15 +277,18 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["MUJOCO_GL"] = "egl"
 
     cap: cv2.VideoCapture | None = None
+    live_reader: _LatestCameraReader | None = None
     if not args.synthetic:
         src = args.video if args.video is not None else args.camera
         cap = cv2.VideoCapture(src)
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video source: {src}")
         if args.video is None:
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            live_reader = _LatestCameraReader(cap)
 
     tracker: PoseHandTracker | None = None
     if not args.synthetic:
@@ -246,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
             args.pose_model,
             args.hand_model,
             enable_hands=not args.no_hands,
+            hand_stride=args.hand_stride,
         )
 
     sim = UnitreeG1Simulator(
@@ -256,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     retargeter = UnitreeG1Retargeter(
         sim.model,
+        ik_iterations=10,
         mirror_robot=not args.no_mirror_robot,
     )
     safety = JointSafetyFilter(
@@ -292,8 +344,11 @@ def main(argv: list[str] | None = None) -> int:
                 timestamp = sim_t
             else:
                 assert cap is not None and tracker is not None
-                ok, raw_frame = cap.read()
-                if not ok:
+                if live_reader is not None:
+                    ok, raw_frame = live_reader.read()
+                else:
+                    ok, raw_frame = cap.read()
+                if not ok or raw_frame is None:
                     break
                 mirrored = args.video is None
                 frame_bgr = cv2.flip(raw_frame, 1) if mirrored else raw_frame
@@ -381,7 +436,9 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if video_writer is not None:
             video_writer.release()
-        if cap is not None:
+        if live_reader is not None:
+            live_reader.release()
+        elif cap is not None:
             cap.release()
         if tracker is not None:
             tracker.close()

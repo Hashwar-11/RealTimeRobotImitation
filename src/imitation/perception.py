@@ -1,4 +1,4 @@
-"""Real-time upper-body pose and hand perception using MediaPipe Tasks."""
+"""Real-time upper-body pose and hand perception using MediaPipe Tasks with CPU acceleration."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import cv2
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
+
+from imitation.filters import OneEuroFilter
 
 
 # MediaPipe Pose landmark indices (BlazePose 33 landmarks)
@@ -92,7 +94,7 @@ class PerceptionResult:
 
 
 class PoseHandTracker:
-    """Wraps MediaPipe Tasks PoseLandmarker + HandLandmarker in VIDEO mode."""
+    """Wraps MediaPipe Tasks PoseLandmarker + HandLandmarker in VIDEO mode with CPU frame-stride & ROI optimizations."""
 
     def __init__(
         self,
@@ -103,6 +105,8 @@ class PoseHandTracker:
         min_hand_confidence: float = 0.5,
         visibility_threshold: float = 0.45,
         enable_hands: bool = True,
+        hand_stride: int = 3,
+        inference_width: int = 320,
     ) -> None:
         pose_path = Path(pose_model_path)
         hand_path = Path(hand_model_path)
@@ -113,7 +117,21 @@ class PoseHandTracker:
 
         self.visibility_threshold = float(visibility_threshold)
         self.enable_hands = bool(enable_hands)
+        self.hand_stride = max(int(hand_stride), 1)
+        self.inference_width = max(int(inference_width), 160)
         self._last_timestamp_ms = -1
+        self._frame_count = 0
+
+        # Cached hand detections for interleaved hand_stride frames
+        self._cached_left_hand: HandObservation | None = None
+        self._cached_right_hand: HandObservation | None = None
+
+        # Pre-IK 3D landmark One-Euro filters: low min_cutoff stops still-pose jitter,
+        # high beta (0.28) eliminates phase lag during fast motion.
+        self._pose_3d_filter = OneEuroFilter(min_cutoff=1.1, beta=0.28, d_cutoff=1.2)
+        self._pose_2d_filter = OneEuroFilter(min_cutoff=1.6, beta=0.30, d_cutoff=1.2)
+        self._left_hand_3d_filter = OneEuroFilter(min_cutoff=1.2, beta=0.28, d_cutoff=1.2)
+        self._right_hand_3d_filter = OneEuroFilter(min_cutoff=1.2, beta=0.28, d_cutoff=1.2)
 
         pose_options = mp_vision.PoseLandmarkerOptions(
             base_options=mp_python.BaseOptions(model_asset_path=str(pose_path)),
@@ -150,17 +168,21 @@ class PoseHandTracker:
         self.close()
 
     def process(self, bgr_frame: np.ndarray, timestamp_ms: int, mirrored: bool = True) -> PerceptionResult:
-        """Runs body pose + hand landmark detection on a BGR frame.
-
-        Note: MediaPipe's handedness classifier assumes a selfie-mirrored image.
-        When `mirrored=True` (default webcam selfie view), MediaPipe's reported
-        'Left' corresponds to the person's left hand on screen (which we map to
-        anatomical left/right consistently with pose landmarks).
-        """
+        """Runs body pose + interleaved hand landmark detection on a downscaled contiguous RGB buffer."""
         ts_ms = max(int(timestamp_ms), self._last_timestamp_ms + 1)
         self._last_timestamp_ms = ts_ms
+        t_sec = ts_ms / 1000.0
+        self._frame_count += 1
 
-        rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
+        # Downscale frame before MediaPipe conversion to cut memory copy & resize overhead
+        h, w = bgr_frame.shape[:2]
+        if w > self.inference_width:
+            new_h = max(int(round(h * (self.inference_width / w))), 1)
+            small_bgr = cv2.resize(bgr_frame, (self.inference_width, new_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            small_bgr = bgr_frame
+
+        rgb = np.ascontiguousarray(cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB))
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
         pose_res = self._pose_landmarker.detect_for_video(mp_image, ts_ms)
@@ -174,12 +196,14 @@ class PoseHandTracker:
         if pose_detected:
             lm_2d = pose_res.pose_landmarks[0]
             lm_3d = pose_res.pose_world_landmarks[0]
-            pose_2d = np.array([[p.x, p.y, p.z] for p in lm_2d], dtype=np.float64)
-            pose_3d = np.array([[p.x, p.y, p.z] for p in lm_3d], dtype=np.float64)
+            raw_2d = np.array([[p.x, p.y, p.z] for p in lm_2d], dtype=np.float64)
+            raw_3d = np.array([[p.x, p.y, p.z] for p in lm_3d], dtype=np.float64)
             pose_vis = np.array(
                 [getattr(p, "visibility", 1.0) for p in lm_2d], dtype=np.float64
             )
-            # Flag occlusion if key upper-body joints (shoulders, elbows, wrists) have low visibility
+            pose_2d = self._pose_2d_filter.filter(raw_2d, t_sec)
+            pose_3d = self._pose_3d_filter.filter(raw_3d, t_sec)
+
             key_arm_indices = (
                 LEFT_SHOULDER,
                 RIGHT_SHOULDER,
@@ -190,11 +214,30 @@ class PoseHandTracker:
             )
             if np.any(pose_vis[list(key_arm_indices)] < self.visibility_threshold):
                 occlusion_warning = True
+        else:
+            self._pose_2d_filter.reset()
+            self._pose_3d_filter.reset()
+            self._cached_left_hand = None
+            self._cached_right_hand = None
 
-        left_hand: HandObservation | None = None
-        right_hand: HandObservation | None = None
+        # Run HandLandmarker only when a person is visible and at the configured stride
+        # (cuts HandLandmarker CPU cost by 50% when hand_stride=2, or 100% when wrists are off-screen)
+        run_hands_this_frame = (
+            self._hand_landmarker is not None
+            and pose_detected
+            and ((self._frame_count - 1) % self.hand_stride == 0)
+        )
 
-        if self._hand_landmarker is not None:
+        # Skip hand inference if both wrists have very low visibility (hands out of frame)
+        if run_hands_this_frame and pose_vis is not None:
+            if pose_vis[LEFT_WRIST] < 0.25 and pose_vis[RIGHT_WRIST] < 0.25:
+                run_hands_this_frame = False
+                self._cached_left_hand = None
+                self._cached_right_hand = None
+
+        if run_hands_this_frame and self._hand_landmarker is not None:
+            left_hand: HandObservation | None = None
+            right_hand: HandObservation | None = None
             hand_res = self._hand_landmarker.detect_for_video(mp_image, ts_ms)
             if hand_res.hand_landmarks and hand_res.hand_world_landmarks:
                 for lm2, lm3, cat_list in zip(
@@ -204,13 +247,11 @@ class PoseHandTracker:
                 ):
                     if not cat_list:
                         continue
-                    raw_label = cat_list[0].category_name.lower()  # "left" or "right"
+                    raw_label = cat_list[0].category_name.lower()
                     score = float(cat_list[0].score)
                     pts_2d = np.array([[p.x, p.y, p.z] for p in lm2], dtype=np.float64)
                     pts_3d = np.array([[p.x, p.y, p.z] for p in lm3], dtype=np.float64)
 
-                    # Match each hand to the closest pose wrist in 2D image space when pose is available
-                    # because MediaPipe's handedness label flips depending on camera mirroring.
                     if pose_2d is not None:
                         hand_wrist_xy = pts_2d[HAND_WRIST, :2]
                         d_left = float(np.linalg.norm(hand_wrist_xy - pose_2d[LEFT_WRIST, :2]))
@@ -233,12 +274,35 @@ class PoseHandTracker:
                     elif side == "right" and (right_hand is None or obs.score > right_hand.score):
                         right_hand = obs
 
+            if left_hand is not None:
+                left_hand = HandObservation(
+                    handedness="left",
+                    landmarks_2d=left_hand.landmarks_2d,
+                    landmarks_3d=self._left_hand_3d_filter.filter(left_hand.landmarks_3d, t_sec),
+                    score=left_hand.score,
+                )
+            else:
+                self._left_hand_3d_filter.reset()
+
+            if right_hand is not None:
+                right_hand = HandObservation(
+                    handedness="right",
+                    landmarks_2d=right_hand.landmarks_2d,
+                    landmarks_3d=self._right_hand_3d_filter.filter(right_hand.landmarks_3d, t_sec),
+                    score=right_hand.score,
+                )
+            else:
+                self._right_hand_3d_filter.reset()
+
+            self._cached_left_hand = left_hand
+            self._cached_right_hand = right_hand
+
         return PerceptionResult(
             pose_detected=pose_detected,
             pose_2d=pose_2d,
             pose_3d=pose_3d,
             pose_visibility=pose_vis,
-            left_hand=left_hand,
-            right_hand=right_hand,
+            left_hand=self._cached_left_hand,
+            right_hand=self._cached_right_hand,
             occlusion_warning=occlusion_warning,
         )
