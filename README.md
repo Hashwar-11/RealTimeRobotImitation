@@ -1,71 +1,60 @@
-# Real-Time Human-to-Humanoid Motion Imitation (Revo 5-Finger Hand)
+# HumanPlus+ Real-Time Humanoid Shadowing (HST) & Autonomous Imitation (HIT)
 
-Single-webcam **upper-body + Revo 5-finger dexterous hand** real-time imitation pipeline targeting a **39-DoF controlled humanoid (3-DoF waist + 14-DoF arms + 22-DoF 5-finger hands)** in **MuJoCo**, built with MediaPipe Tasks, dual-stage One-Euro temporal smoothing, temporally-regularized Jacobian IK, and kinematic safety limits.
+Full-stack **HumanPlus (`MarkFzp/humanplus`)** system upgraded for a **51-DoF Whole-Body + Revo 5-Finger Dexterous Humanoid** in **MuJoCo**, featuring:
+1. **Live Webcam / Phone Camera Whole-Body Shadowing (HST):** Single RGB camera tracking with WHAM-inspired gravity-stabilized body frame & bone-length consistency, HaMeR/MANO-inspired 5-finger tendon coupling & kinematic next-state hand prediction, 12-DoF lower-body squat/CoM balance reflex, and critically-damped 2nd-order PD motor dynamics.
+2. **Binocular Egocentric Stereo Vision (`ego_left_cam` | `ego_right_cam`):** Stereo RGB cameras mounted inside the humanoid's head looking at the hands and bimanual tabletop workspace, displayed live as a Picture-in-Picture (PIP) overlay.
+3. **Humanoid Imitation Transformer (HIT):** Visuomotor Action-Chunking Transformer with Multi-Head Self-Attention and Exponential Temporal Ensembling ($w_i = \exp(-m \cdot i)$) that learns from `.npz` teleoperation demos and controls the humanoid **100% autonomously without a webcam**.
 
-## Architecture
+---
 
-```text
-Webcam / Video (OpenCV)
-  ↓
-MediaPipe Tasks (PoseLandmarker 33-pt 3D + HandLandmarker 21-pt 3D x2)
-  ↓
-3D Landmark One-Euro Smoothing + Gravity-Stabilized Body Frame Normalization
-  ↓
-Temporally-Regularized MuJoCo Jacobian IK (4-DoF arms) + Waist/Wrist/Revo 5-Finger Retargeting (39 DoF total)
-  ↓
-One-Euro Joint Smoothing + Deadband + Safety Filter (Joint Limits, Velocity & Acceleration Clamping)
-  ↓
-MuJoCo Humanoid Simulation + Side-by-Side Live HUD (FPS, Latency, IK Error, Limit Warnings)
-  ↓
-Optional `.npz` Synchronized Trajectory Dataset Export (for Phase 2 Kaggle Residual-Correction Training)
-```
+## Controlled Whole-Body Humanoid Joints (51 DoF + 3D Root)
 
-## Controlled Humanoid Joints (39 DoF)
-
+- **Lower-Body Balance & Squat (12 DoF):** bilateral `hip_pitch`, `hip_roll`, `hip_yaw`, `knee`, `ankle_pitch`, `ankle_roll` + 3D Pelvis Root `(X, Y, Z)`
 - **Waist / Torso (3 DoF):** `waist_yaw`, `waist_roll`, `waist_pitch`
-- **Arms (14 DoF):** bilateral `shoulder_pitch`, `shoulder_roll`, `shoulder_yaw`, `elbow`, `wrist_roll`, `wrist_pitch`, `wrist_yaw`
+- **Arms & Wrists (14 DoF):** bilateral `shoulder_pitch`, `shoulder_roll`, `shoulder_yaw`, `elbow`, `wrist_roll`, `wrist_pitch`, `wrist_yaw`
 - **Revo 5-Finger Hands (22 DoF / 11 per hand):** bilateral `thumb_0/1/2`, `index_0/1`, `middle_0/1`, `ring_0/1`, `pinky_0/1`
+
+---
 
 ## Quick Start
 
-### 1. Live Webcam Demo (Side-by-Side Human + Unitree G1)
-
+### 1. Live Webcam Shadowing (Default)
 ```bash
 uv run humanoid-imitate
 ```
-
-Useful flags:
-- `--camera 0` — choose webcam index
-- `--no-mirror-robot` — anatomical left=left mapping (default is mirror mode)
-- `--camera-preset front_34|front|closeup_upper|side` — initial MuJoCo viewpoint
-- `--no-hands` — disable hand landmark detection for higher FPS on slow CPUs
-- `--output-video outputs/demo.mp4` — record the side-by-side demo video
-- `--save-trajectory outputs/session.npz` — export paired `(human_pose_3d, q_target, q_actual, ik_error_m, occlusion_flag)` arrays for Phase 2 Kaggle training
+- Connect a USB webcam or phone camera (`--camera 0`, `--camera 2`, or `--video http://192.168.1.5:8080/video`).
+- Press **`a`** at any time in the live window to switch between **Live Human Shadowing (HST)** and **Autonomous Visuomotor Execution (HIT)**!
 
 ### Interactive Keyboard Controls
-
 | Key | Action |
 |---|---|
-| `c` | Cycle MuJoCo camera viewpoint (`front_34`, `front`, `closeup_upper`, `side`) |
-| `m` | Toggle Mirror vs Anatomical mode |
-| `r` | Start / stop recording `.npz` trajectory dataset into `outputs/` |
-| `q` / `ESC` | Quit and print session evaluation summary |
+| `a` | Toggle **Live Webcam Shadowing (HST)** vs. **Autonomous Execution (HIT)** |
+| `e` | Toggle **Binocular Egocentric Stereo Camera PIP** overlay (`L \| R`) |
+| `c` | Cycle 3D camera viewpoint (`front_34`, `front`, `closeup_upper`, `side`) |
+| `m` | Toggle Mirror vs. Anatomical mode |
+| `r` | Start / stop recording `.npz` demonstration (poses + joints + binocular visual embeddings) |
+| `q` / `ESC` | Quit and print evaluation summary |
 
-### 2. Run on a Pre-Recorded Video
-
+### 2. Run on a Recorded Video & Export Demonstration Dataset
 ```bash
-uv run humanoid-imitate --video path/to/clip.mp4 --output-video outputs/retargeted.mp4
+uv run humanoid-imitate --video Videos/input1.mp4 --output-video outputs/input1_retargeted.mp4 --save-trajectory outputs/input1_traj.npz
 ```
 
-### 3. Run Synthetic Motion Smoke Demo (No Webcam Needed)
-
+### 3. Train HST Shadowing & HIT Action-Chunking Transformer Policies
 ```bash
-uv run humanoid-imitate --synthetic --headless --max-frames 150 --output-video outputs/synthetic_demo.mp4
+# Train HST temporal residual policy
+uv run humanoid-imitate --train-hst outputs/input1_traj.npz --hst-policy outputs/temporal_policy.npz
+
+# Train HIT autonomous visuomotor action-chunking policy
+uv run humanoid-imitate --train-hit outputs/input1_traj.npz --hit-policy outputs/hit_policy.npz
 ```
 
-## Running Tests
+### 4. Run 100% Autonomous HIT Mode (No Webcam Required)
+```bash
+uv run humanoid-imitate --autonomous-hit --hit-policy outputs/hit_policy.npz
+```
 
+### 5. Run Automated Tests
 ```bash
 uv run pytest -v
 ```
-# RealTimeRobotImitation

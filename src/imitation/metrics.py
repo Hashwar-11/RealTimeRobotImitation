@@ -127,13 +127,14 @@ class MetricsTracker:
 
 @dataclass
 class TrajectoryRecorder:
-    """Records synchronized human-to-robot trajectories to `.npz` for Phase 2 training."""
+    """Records synchronized human-to-robot trajectories + binocular egocentric embeddings to `.npz`."""
 
     joint_names: list[str]
     timestamps: list[float] = field(default_factory=list)
     human_pose_3d: list[np.ndarray] = field(default_factory=list)
     q_target: list[np.ndarray] = field(default_factory=list)
     q_actual: list[np.ndarray] = field(default_factory=list)
+    ego_visual_embed: list[np.ndarray] = field(default_factory=list)
     ik_error_m: list[float] = field(default_factory=list)
     occlusion_flag: list[bool] = field(default_factory=list)
 
@@ -145,6 +146,7 @@ class TrajectoryRecorder:
         q_actual: np.ndarray,
         ik_error_m: float,
         occlusion_flag: bool,
+        ego_visual_feat: np.ndarray | None = None,
     ) -> None:
         self.timestamps.append(float(timestamp))
         if pose_3d is None:
@@ -153,6 +155,10 @@ class TrajectoryRecorder:
             self.human_pose_3d.append(np.asarray(pose_3d, dtype=np.float32))
         self.q_target.append(np.asarray(q_target, dtype=np.float32))
         self.q_actual.append(np.asarray(q_actual, dtype=np.float32))
+        if ego_visual_feat is None:
+            self.ego_visual_embed.append(np.zeros(48, dtype=np.float32))
+        else:
+            self.ego_visual_embed.append(np.asarray(ego_visual_feat, dtype=np.float32))
         self.ik_error_m.append(float(ik_error_m))
         self.occlusion_flag.append(bool(occlusion_flag))
 
@@ -166,6 +172,7 @@ class TrajectoryRecorder:
             human_pose_3d=np.stack(self.human_pose_3d) if self.human_pose_3d else np.empty((0, 33, 3)),
             q_target=np.stack(self.q_target) if self.q_target else np.empty((0, len(self.joint_names))),
             q_actual=np.stack(self.q_actual) if self.q_actual else np.empty((0, len(self.joint_names))),
+            ego_visual_embed=np.stack(self.ego_visual_embed) if self.ego_visual_embed else np.empty((0, 48)),
             ik_error_m=np.array(self.ik_error_m, dtype=np.float32),
             occlusion_flag=np.array(self.occlusion_flag, dtype=bool),
         )

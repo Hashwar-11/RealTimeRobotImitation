@@ -83,12 +83,12 @@ class JointSafetyFilter:
         joint_names: list[str],
         lower_limits: np.ndarray,
         upper_limits: np.ndarray,
-        max_velocity: float = 5.0,
-        max_acceleration: float = 35.0,
+        max_velocity: float = 4.2,
+        max_acceleration: float = 28.0,
         margin_rad: float = 0.02,
-        min_cutoff: float = 1.15,
-        beta: float = 0.25,
-        deadband_rad: float = 0.0025,
+        min_cutoff: float = 1.0,
+        beta: float = 0.15,
+        deadband_rad: float = 0.008,
     ) -> None:
         self.joint_names = list(joint_names)
         self.lower = np.asarray(lower_limits, dtype=np.float64)

@@ -1,4 +1,4 @@
-"""Human-to-Humanoid upper-body and Revo 5-finger hand retargeting with temporally-regularized Jacobian IK."""
+"""HumanPlus HST (Humanoid Shadowing Transformer) 51-DoF Whole-Body + Revo 5-Finger Retargeting."""
 
 from __future__ import annotations
 
@@ -107,25 +107,19 @@ RIGHT_HAND_JOINTS = [
     "right_hand_pinky_1_joint",
 ]
 
-# Legacy 3-finger fallback list if someone loads the old g1_with_hands.xml
-LEFT_HAND_JOINTS_DEX3 = [
-    "left_hand_thumb_0_joint",
-    "left_hand_thumb_1_joint",
-    "left_hand_thumb_2_joint",
-    "left_hand_middle_0_joint",
-    "left_hand_middle_1_joint",
-    "left_hand_index_0_joint",
-    "left_hand_index_1_joint",
-]
-
-RIGHT_HAND_JOINTS_DEX3 = [
-    "right_hand_thumb_0_joint",
-    "right_hand_thumb_1_joint",
-    "right_hand_thumb_2_joint",
-    "right_hand_middle_0_joint",
-    "right_hand_middle_1_joint",
-    "right_hand_index_0_joint",
-    "right_hand_index_1_joint",
+LOWER_BODY_BALANCE_JOINTS = [
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_pitch_joint",
+    "left_ankle_roll_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_pitch_joint",
+    "right_ankle_roll_joint",
 ]
 
 CONTROLLED_JOINTS = (
@@ -158,11 +152,7 @@ def _compute_human_body_frame(
     pose_3d: np.ndarray,
     pose_visibility: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Constructs a stable orthonormal torso basis aligned with humanoid (+X forward, +Y left, +Z up).
-
-    When hips are occluded/low-confidence in upper-body webcam shots, blends with gravity vertical
-    (0, -1, 0) so the torso reference frame does not wobble.
-    """
+    """Constructs a gravity-stabilized orthonormal torso basis (WHAM-style root coordinate frame)."""
     l_sh = pose_3d[LEFT_SHOULDER]
     r_sh = pose_3d[RIGHT_SHOULDER]
     l_hip = pose_3d[LEFT_HIP]
@@ -177,7 +167,6 @@ def _compute_human_body_frame(
 
     raw_up = _safe_normalize(shoulder_center - hip_center, np.array([0.0, -1.0, 0.0]))
     gravity_up = np.array([0.0, -1.0, 0.0], dtype=np.float64)
-    # Blend with gravity vertical when hip visibility is weak to eliminate upper-body wobble
     w_hip = 0.65 * hip_conf
     z_up = _safe_normalize(w_hip * raw_up + (1.0 - w_hip) * gravity_up, gravity_up)
 
@@ -203,7 +192,6 @@ def _estimate_waist_angles(
     hip_conf = 1.0
     if pose_visibility is not None:
         hip_conf = float(np.clip(min(pose_visibility[LEFT_HIP], pose_visibility[RIGHT_HIP]), 0.0, 1.0))
-    # Attenuate waist motion if hips are out of frame so robot torso stays rock solid
     gain = 0.25 + 0.75 * hip_conf
 
     shoulder_center = 0.5 * (l_sh + r_sh)
@@ -245,15 +233,7 @@ def _finger_curl_pair(pts: np.ndarray, mcp: int, pip: int, dip: int, tip: int) -
 
 
 def _compute_revo_5finger_hand_joints(hand: HandObservation | None, side: str) -> np.ndarray:
-    """Maps MediaPipe 21-point 3D hand landmarks to Revo 5-finger 11 hand joints.
-
-    Joint order (11 DoF):
-      [thumb_0, thumb_1, thumb_2,
-       index_0, index_1,
-       middle_0, middle_1,
-       ring_0, ring_1,
-       pinky_0, pinky_1]
-    """
+    """Maps 21-point 3D hand landmarks to Revo 5-finger 11 hand joints with HaMeR/MANO tendon synergy."""
     if side == "left":
         neutral = np.array(
             [0.0, 0.25, 0.05, -0.05, -0.05, -0.05, -0.05, -0.05, -0.05, -0.05, -0.05],
@@ -270,13 +250,22 @@ def _compute_revo_5finger_hand_joints(hand: HandObservation | None, side: str) -
 
     pts = hand.landmarks_3d
 
-    # Four fingers (Index, Middle, Ring, Pinky)
     idx_0, idx_1 = _finger_curl_pair(pts, INDEX_MCP, INDEX_PIP, INDEX_DIP, INDEX_TIP)
     mid_0, mid_1 = _finger_curl_pair(pts, MIDDLE_MCP, MIDDLE_PIP, MIDDLE_DIP, MIDDLE_TIP)
     rng_0, rng_1 = _finger_curl_pair(pts, RING_MCP, RING_PIP, RING_DIP, RING_TIP)
     pnk_0, pnk_1 = _finger_curl_pair(pts, PINKY_MCP, PINKY_PIP, PINKY_DIP, PINKY_TIP)
 
-    # Thumb opposition & flexion
+    # HaMeR / MANO anatomical tendon coupling & self-occlusion neighbor synergy
+    idx_1 = 0.78 * idx_1 + 0.22 * idx_0
+    mid_1 = 0.78 * mid_1 + 0.22 * mid_0
+    rng_1 = 0.75 * rng_1 + 0.25 * rng_0
+    pnk_1 = 0.75 * pnk_1 + 0.25 * pnk_0
+
+    rng_0 = 0.80 * rng_0 + 0.12 * mid_0 + 0.08 * pnk_0
+    rng_1 = 0.80 * rng_1 + 0.12 * mid_1 + 0.08 * pnk_1
+    pnk_0 = 0.82 * pnk_0 + 0.18 * rng_0
+    pnk_1 = 0.82 * pnk_1 + 0.18 * rng_1
+
     thumb_mcp_ang = _joint_bend_angle(pts[THUMB_CMC], pts[THUMB_MCP], pts[THUMB_IP])
     thumb_ip_ang = _joint_bend_angle(pts[THUMB_MCP], pts[THUMB_IP], pts[THUMB_TIP])
     thumb_1_curl = float(np.clip((thumb_mcp_ang - 0.12) / 1.05, 0.0, 1.0))
@@ -322,16 +311,6 @@ def _compute_revo_5finger_hand_joints(hand: HandObservation | None, side: str) -
         )
 
 
-def _compute_dex3_hand_joints(hand: HandObservation | None, side: str) -> np.ndarray:
-    """Fallback 7-DoF mapping when using the 3-finger Dex3 XML."""
-    full_11 = _compute_revo_5finger_hand_joints(hand, side)
-    # Dex3 order: [thumb_0, thumb_1, thumb_2, middle_0, middle_1, index_0, index_1]
-    return np.array(
-        [full_11[0], full_11[1], full_11[2], full_11[5], full_11[6], full_11[3], full_11[4]],
-        dtype=np.float64,
-    )
-
-
 def _estimate_wrist_angles(
     pose_3d: np.ndarray,
     hand: HandObservation | None,
@@ -340,18 +319,14 @@ def _estimate_wrist_angles(
     index_idx: int,
     pinky_idx: int,
     side: str,
+    prev_wrist_q: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Estimates [wrist_roll, wrist_pitch, wrist_yaw] relative to the forearm."""
+    """Estimates [wrist_roll, wrist_pitch, wrist_yaw] relative to the forearm without atan2 branch flips."""
     forearm = _safe_normalize(pose_3d[wrist_idx] - pose_3d[elbow_idx], np.array([1.0, 0.0, 0.0]))
 
-    if hand is not None:
-        pts = hand.landmarks_3d
-        hand_fwd = _safe_normalize(pts[MIDDLE_MCP] - pts[HAND_WRIST], forearm)
-        hand_lat = _safe_normalize(pts[INDEX_MCP] - pts[PINKY_MCP], np.array([0.0, 1.0, 0.0]))
-    else:
-        hand_center = 0.5 * (pose_3d[index_idx] + pose_3d[pinky_idx])
-        hand_fwd = _safe_normalize(hand_center - pose_3d[wrist_idx], forearm)
-        hand_lat = _safe_normalize(pose_3d[index_idx] - pose_3d[pinky_idx], np.array([0.0, 1.0, 0.0]))
+    hand_center = 0.5 * (pose_3d[index_idx] + pose_3d[pinky_idx])
+    hand_fwd = _safe_normalize(hand_center - pose_3d[wrist_idx], forearm)
+    hand_lat = _safe_normalize(pose_3d[index_idx] - pose_3d[pinky_idx], np.array([0.0, 1.0, 0.0]))
 
     palm_normal = _safe_normalize(np.cross(hand_fwd, hand_lat), np.array([0.0, 0.0, 1.0]))
     if side == "right":
@@ -362,37 +337,47 @@ def _estimate_wrist_angles(
     ref_side = _safe_normalize(np.cross(forearm, ref_up), np.array([0.0, 0.0, 1.0]))
     ref_up_ortho = _safe_normalize(np.cross(ref_side, forearm), ref_up)
 
-    pitch = float(np.clip(math.asin(np.clip(np.dot(ortho_dev, ref_up_ortho), -0.9, 0.9)), -1.0, 1.0))
-    yaw = float(np.clip(math.asin(np.clip(np.dot(ortho_dev, ref_side), -0.9, 0.9)), -0.9, 0.9))
+    pitch = float(np.clip(math.asin(np.clip(np.dot(ortho_dev, ref_up_ortho), -0.85, 0.85)) * 0.7, -0.75, 0.75))
+    yaw = float(np.clip(math.asin(np.clip(np.dot(ortho_dev, ref_side), -0.85, 0.85)) * 0.7, -0.65, 0.65))
 
     roll_y = float(np.dot(palm_normal, ref_up_ortho))
     roll_x = float(np.dot(palm_normal, ref_side))
-    roll = float(np.clip(math.atan2(roll_y, roll_x) * 0.50, -1.3, 1.3))
+    raw_angle = math.atan2(roll_y, roll_x)
     if side == "right":
         yaw = -yaw
-        roll = -roll
+        raw_angle = -raw_angle
 
-    return np.array([roll, pitch, yaw], dtype=np.float64)
+    roll = float(np.clip(raw_angle * 0.45, -0.85, 0.85))
+    target_wrist = np.array([roll, pitch, yaw], dtype=np.float64)
+
+    if prev_wrist_q is not None:
+        delta = np.clip(target_wrist - prev_wrist_q, -0.12, 0.12)
+        target_wrist = prev_wrist_q + delta
+
+    return target_wrist
 
 
 @dataclass
 class RetargetResult:
-    """Output of one human-to-humanoid retargeting step."""
+    """Output of one HumanPlus HST 51-DoF whole-body shadowing step."""
 
     q_controlled: np.ndarray
     ik_position_error_m: float
     left_wrist_target: np.ndarray | None
     right_wrist_target: np.ndarray | None
+    q_lower_body: np.ndarray | None = None
+    pelvis_z_offset: float = 0.0
+    pelvis_xy_offset: np.ndarray | None = None
 
 
 class UnitreeG1Retargeter:
-    """Maps MediaPipe 3D upper-body & hand landmarks to humanoid + Revo 5-finger joint angles."""
+    """HumanPlus HST 51-DoF Whole-Body + Revo 5-Finger Shadowing Retargeter."""
 
     def __init__(
         self,
         model: mujoco.MjModel,
         *,
-        ik_iterations: int = 16,
+        ik_iterations: int = 12,
         ik_damping: float = 0.045,
         mirror_robot: bool = True,
     ) -> None:
@@ -402,29 +387,14 @@ class UnitreeG1Retargeter:
         self.ik_damping = float(ik_damping)
         self.mirror_robot = bool(mirror_robot)
 
-        # Auto-detect whether the loaded MuJoCo model has Revo 5-finger hands (11 DoF/hand)
-        # or legacy 3-finger hands (7 DoF/hand)
-        has_revo_5finger = (
-            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "left_hand_ring_0_joint") >= 0
-            and mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "left_hand_pinky_0_joint") >= 0
-        )
-        self.is_five_finger = has_revo_5finger
-        self.left_hand_joint_names = list(LEFT_HAND_JOINTS if has_revo_5finger else LEFT_HAND_JOINTS_DEX3)
-        self.right_hand_joint_names = list(RIGHT_HAND_JOINTS if has_revo_5finger else RIGHT_HAND_JOINTS_DEX3)
+        self.left_hand_joint_names = list(LEFT_HAND_JOINTS)
+        self.right_hand_joint_names = list(RIGHT_HAND_JOINTS)
+        self.joint_names = list(CONTROLLED_JOINTS)
 
-        self.joint_names = (
-            WAIST_JOINTS
-            + LEFT_ARM_IK_JOINTS
-            + LEFT_WRIST_JOINTS
-            + self.left_hand_joint_names
-            + RIGHT_ARM_IK_JOINTS
-            + RIGHT_WRIST_JOINTS
-            + self.right_hand_joint_names
-        )
         self.joint_ids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n) for n in self.joint_names]
         if any(jid < 0 for jid in self.joint_ids):
             missing = [n for n, jid in zip(self.joint_names, self.joint_ids) if jid < 0]
-            raise ValueError(f"Missing joints in humanoid model: {missing}")
+            raise ValueError(f"Missing joints in Revo 5-finger humanoid model: {missing}")
 
         self.qpos_indices = np.array([int(model.jnt_qposadr[jid]) for jid in self.joint_ids], dtype=int)
         self.dof_indices = np.array([int(model.jnt_dofadr[jid]) for jid in self.joint_ids], dtype=int)
@@ -455,22 +425,16 @@ class UnitreeG1Retargeter:
             self.lower_limits + 1e-3,
             self.upper_limits - 1e-3,
         )
-        init_l_hand = (
-            _compute_revo_5finger_hand_joints(None, "left")
-            if self.is_five_finger
-            else _compute_dex3_hand_joints(None, "left")
-        )
-        init_r_hand = (
-            _compute_revo_5finger_hand_joints(None, "right")
-            if self.is_five_finger
-            else _compute_dex3_hand_joints(None, "right")
-        )
+        init_l_hand = _compute_revo_5finger_hand_joints(None, "left")
+        init_r_hand = _compute_revo_5finger_hand_joints(None, "right")
         self._set_group_in_qpos(self._base_qpos, self.left_hand_joint_names, init_l_hand)
         self._set_group_in_qpos(self._base_qpos, self.right_hand_joint_names, init_r_hand)
 
-        # Hold state for hands so brief 1-frame MediaPipe dropouts don't snap fingers open/closed
         self._last_l_hand_q = init_l_hand.copy()
         self._last_r_hand_q = init_r_hand.copy()
+        self._last_l_wrist_q = np.zeros(3, dtype=np.float64)
+        self._last_r_wrist_q = np.zeros(3, dtype=np.float64)
+        self._prev_pose_3d: np.ndarray | None = None
         self._l_hand_missing_frames = 0
         self._r_hand_missing_frames = 0
 
@@ -509,6 +473,22 @@ class UnitreeG1Retargeter:
         self._r_arm_lo, self._r_arm_hi = self._group_limits(RIGHT_ARM_IK_JOINTS)
         self._r_arm_neutral = self._base_qpos[self._r_arm_qpos_idx].copy()
 
+        # Whole-body lower-body balance & squat indices (12 leg joints)
+        self.lower_body_joint_names = list(LOWER_BODY_BALANCE_JOINTS)
+        self.lower_body_joint_ids = [
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n) for n in self.lower_body_joint_names
+        ]
+        self.lower_body_qpos_indices = np.array(
+            [int(model.jnt_qposadr[jid]) for jid in self.lower_body_joint_ids if jid >= 0], dtype=int
+        )
+        self._last_lower_body_q = np.zeros(len(self.lower_body_qpos_indices), dtype=np.float64)
+        self._last_pelvis_z_offset = 0.0
+        self._last_pelvis_xy_offset = np.zeros(2, dtype=np.float64)
+        self._ref_shoulder_height: float | None = None
+        self._ref_shoulder_xy: np.ndarray | None = None
+        self._human_ua_len_ema: float | None = None
+        self._human_fa_len_ema: float | None = None
+
     def _group_qpos_indices(self, names: list[str]) -> np.ndarray:
         return np.array([self.qpos_indices[self._name_to_ctrl_idx[n]] for n in names], dtype=int)
 
@@ -546,7 +526,7 @@ class UnitreeG1Retargeter:
         w_elbow = 0.50
         w_wrist = 1.0
         posture_gain = 1.5e-3
-        temporal_gain = 4.0e-3  # Penalizes sudden redundant configuration flips between frames
+        temporal_gain = 4.0e-3
         lam2 = self.ik_damping ** 2
 
         for _ in range(self.ik_iterations):
@@ -588,32 +568,57 @@ class UnitreeG1Retargeter:
         last_hand_q: np.ndarray,
         missing_frames: int,
     ) -> tuple[np.ndarray, int]:
-        """Prevents 1-frame hand detection dropouts from snapping fingers open and closed."""
-        compute_fn = _compute_revo_5finger_hand_joints if self.is_five_finger else _compute_dex3_hand_joints
+        """Smoothly updates finger joints during predicted frames while allowing responsive real observations."""
         if hand_obs is not None:
-            target_q = compute_fn(hand_obs, side=side)
+            target_q = _compute_revo_5finger_hand_joints(hand_obs, side=side)
+            if getattr(hand_obs, "predicted", False):
+                delta = np.clip(target_q - last_hand_q, -0.08, 0.08)
+                return last_hand_q + delta, 0
             return target_q, 0
 
         missing_frames += 1
-        neutral_q = compute_fn(None, side=side)
-        # Hold last finger pose for brief dropouts (< 10 frames), then gently decay to neutral
-        if missing_frames <= 10:
+        neutral_q = _compute_revo_5finger_hand_joints(None, side=side)
+        if missing_frames <= 15:
             return last_hand_q.copy(), missing_frames
-        blend = 0.12
+        blend = 0.08
         return (1.0 - blend) * last_hand_q + blend * neutral_q, missing_frames
 
     def retarget(self, obs: PerceptionResult) -> RetargetResult:
-        """Retargets one frame of MediaPipe pose + hand observations into humanoid joint angles."""
+        """Retargets one frame of pose + hand observations into 51-DoF HumanPlus whole-body joint angles."""
         if not obs.pose_detected or obs.pose_3d is None:
             return RetargetResult(
                 q_controlled=self._last_q_controlled.copy(),
                 ik_position_error_m=0.0,
                 left_wrist_target=None,
                 right_wrist_target=None,
+                q_lower_body=self._last_lower_body_q.copy(),
+                pelvis_z_offset=self._last_pelvis_z_offset,
+                pelvis_xy_offset=self._last_pelvis_xy_offset.copy(),
             )
 
-        pose_3d = obs.pose_3d
+        pose_3d = obs.pose_3d.copy()
         pose_vis = obs.pose_visibility
+
+        # Stationary human keypoint deadzone
+        is_body_stationary = False
+        if self._prev_pose_3d is not None:
+            arm_indices = [
+                LEFT_SHOULDER, RIGHT_SHOULDER,
+                LEFT_ELBOW, RIGHT_ELBOW,
+                LEFT_WRIST, RIGHT_WRIST,
+                LEFT_INDEX, RIGHT_INDEX,
+                LEFT_PINKY, RIGHT_PINKY,
+            ]
+            diffs = np.linalg.norm(pose_3d[arm_indices] - self._prev_pose_3d[arm_indices], axis=-1)
+            if float(np.max(diffs[:6])) < 0.014:
+                is_body_stationary = True
+            for idx, d in zip(arm_indices, diffs):
+                if d < 0.015:
+                    pose_3d[idx] = self._prev_pose_3d[idx]
+                elif d < 0.030:
+                    alpha = (d - 0.015) / (0.030 - 0.015)
+                    pose_3d[idx] = (1.0 - alpha) * self._prev_pose_3d[idx] + alpha * pose_3d[idx]
+        self._prev_pose_3d = pose_3d.copy()
 
         self._ik_data.qpos[:] = self._base_qpos
         self._ik_data.qpos[self.qpos_indices] = self._last_q_controlled
@@ -622,18 +627,25 @@ class UnitreeG1Retargeter:
 
         swap_sides = not self.mirror_robot
 
-        # 1. Waist orientation (yaw, roll, pitch) with hip-confidence stabilization
+        # 1. Waist orientation (yaw, roll, pitch)
         waist_q = _estimate_waist_angles(pose_3d, pose_visibility=pose_vis, swap_sides=swap_sides)
         self._set_group_in_qpos(self._ik_data.qpos, WAIST_JOINTS, waist_q)
         mujoco.mj_kinematics(self.model, self._ik_data)
 
-        # 2. Construct gravity-stabilized human torso frame & express arm unit vectors in body space
+        # 2. Construct WHAM-style gravity-stabilized human torso frame
         R_mp_from_body, _, _ = _compute_human_body_frame(pose_3d, pose_visibility=pose_vis)
         R_body_from_mp = R_mp_from_body.T
 
         def human_arm_dirs_in_body(sh_i: int, el_i: int, wr_i: int) -> tuple[np.ndarray, np.ndarray]:
-            ua_mp = _safe_normalize(pose_3d[el_i] - pose_3d[sh_i], np.array([0.0, 1.0, 0.0]))
-            fa_mp = _safe_normalize(pose_3d[wr_i] - pose_3d[el_i], ua_mp)
+            ua_vec = pose_3d[el_i] - pose_3d[sh_i]
+            fa_vec = pose_3d[wr_i] - pose_3d[el_i]
+            ua_len = float(np.linalg.norm(ua_vec))
+            fa_len = float(np.linalg.norm(fa_vec))
+            if ua_len > 0.08 and fa_len > 0.08:
+                self._human_ua_len_ema = ua_len if self._human_ua_len_ema is None else (0.95 * self._human_ua_len_ema + 0.05 * ua_len)
+                self._human_fa_len_ema = fa_len if self._human_fa_len_ema is None else (0.95 * self._human_fa_len_ema + 0.05 * fa_len)
+            ua_mp = _safe_normalize(ua_vec, np.array([0.0, 1.0, 0.0]))
+            fa_mp = _safe_normalize(fa_vec, ua_mp)
             return R_body_from_mp @ ua_mp, R_body_from_mp @ fa_mp
 
         l_ua_body, l_fa_body = human_arm_dirs_in_body(LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST)
@@ -691,18 +703,29 @@ class UnitreeG1Retargeter:
         )
 
         # 5. Wrist orientation
-        l_wrist_q = _estimate_wrist_angles(pose_3d, robot_l_hand_obs, *l_pose_indices, side="left")
-        r_wrist_q = _estimate_wrist_angles(pose_3d, robot_r_hand_obs, *r_pose_indices, side="right")
+        l_wrist_q = _estimate_wrist_angles(
+            pose_3d, robot_l_hand_obs, *l_pose_indices, side="left", prev_wrist_q=self._last_l_wrist_q
+        )
+        r_wrist_q = _estimate_wrist_angles(
+            pose_3d, robot_r_hand_obs, *r_pose_indices, side="right", prev_wrist_q=self._last_r_wrist_q
+        )
+        self._last_l_wrist_q = l_wrist_q.copy()
+        self._last_r_wrist_q = r_wrist_q.copy()
         self._set_group_in_qpos(self._ik_data.qpos, LEFT_WRIST_JOINTS, l_wrist_q)
         self._set_group_in_qpos(self._ik_data.qpos, RIGHT_WRIST_JOINTS, r_wrist_q)
 
-        # 6. Revo 5-finger hand joints (with dropout hold & smooth decay)
+        # 6. Revo 5-finger hand joints
         l_hand_q, self._l_hand_missing_frames = self._smooth_hand_update(
             robot_l_hand_obs, "left", self._last_l_hand_q, self._l_hand_missing_frames
         )
         r_hand_q, self._r_hand_missing_frames = self._smooth_hand_update(
             robot_r_hand_obs, "right", self._last_r_hand_q, self._r_hand_missing_frames
         )
+        if is_body_stationary:
+            l_diff = l_hand_q - self._last_l_hand_q
+            r_diff = r_hand_q - self._last_r_hand_q
+            l_hand_q = np.where(np.abs(l_diff) < 0.45, self._last_l_hand_q, l_hand_q)
+            r_hand_q = np.where(np.abs(r_diff) < 0.45, self._last_r_hand_q, r_hand_q)
         self._last_l_hand_q = l_hand_q.copy()
         self._last_r_hand_q = r_hand_q.copy()
 
@@ -716,9 +739,57 @@ class UnitreeG1Retargeter:
         )
         self._last_q_controlled = q_out.copy()
 
+        # 7. HumanPlus HST 12-DoF Lower-Body Squat & CoM Balance Reflex + Root XY/Z Tracking
+        sh_mid_y = 0.5 * (pose_3d[LEFT_SHOULDER, 1] + pose_3d[RIGHT_SHOULDER, 1])
+        if self._ref_shoulder_height is None:
+            self._ref_shoulder_height = float(sh_mid_y)
+        else:
+            self._ref_shoulder_height = 0.995 * self._ref_shoulder_height + 0.005 * float(sh_mid_y)
+
+        crouch_delta = float(np.clip(sh_mid_y - self._ref_shoulder_height, -0.02, 0.18))
+        lean_mag = abs(float(waist_q[2])) + 0.5 * abs(float(waist_q[1]))
+        knee_bend = float(np.clip(crouch_delta * 3.2 + lean_mag * 0.42, 0.04, 0.65))
+
+        hip_pitch = -0.52 * knee_bend - 0.28 * float(waist_q[2])
+        ankle_pitch = -0.48 * knee_bend + 0.22 * float(waist_q[2])
+        hip_roll = -0.25 * float(waist_q[1])
+        ankle_roll = 0.25 * float(waist_q[1])
+        hip_yaw = -0.22 * float(waist_q[0])
+
+        target_lower = np.array(
+            [
+                hip_pitch, hip_roll, hip_yaw, knee_bend, ankle_pitch, ankle_roll,
+                hip_pitch, hip_roll, hip_yaw, knee_bend, ankle_pitch, ankle_roll,
+            ],
+            dtype=np.float64,
+        )
+        self._last_lower_body_q = 0.82 * self._last_lower_body_q + 0.18 * target_lower
+
+        thigh_len = 0.30
+        shank_len = 0.30
+        crouch_z = (thigh_len + shank_len) - (
+            thigh_len * math.cos(0.5 * float(self._last_lower_body_q[3]))
+            + shank_len * math.cos(0.5 * float(self._last_lower_body_q[3]))
+        )
+        self._last_pelvis_z_offset = -float(np.clip(crouch_z, 0.0, 0.12))
+
+        if obs.pose_2d is not None:
+            sh_xy = 0.5 * (obs.pose_2d[LEFT_SHOULDER, :2] + obs.pose_2d[RIGHT_SHOULDER, :2])
+            if self._ref_shoulder_xy is None:
+                self._ref_shoulder_xy = sh_xy.copy()
+            else:
+                self._ref_shoulder_xy = 0.996 * self._ref_shoulder_xy + 0.004 * sh_xy
+            lateral_shift = float(np.clip((sh_xy[0] - self._ref_shoulder_xy[0]) * 0.25, -0.06, 0.06))
+            fwd_shift = float(np.clip(float(waist_q[2]) * 0.08, -0.04, 0.04))
+            target_xy = np.array([fwd_shift, -lateral_shift if swap_sides else lateral_shift], dtype=np.float64)
+            self._last_pelvis_xy_offset = 0.85 * self._last_pelvis_xy_offset + 0.15 * target_xy
+
         return RetargetResult(
             q_controlled=q_out,
             ik_position_error_m=0.5 * (err_l + err_r),
             left_wrist_target=p_l_wr_target,
             right_wrist_target=p_r_wr_target,
+            q_lower_body=self._last_lower_body_q.copy(),
+            pelvis_z_offset=self._last_pelvis_z_offset,
+            pelvis_xy_offset=self._last_pelvis_xy_offset.copy(),
         )

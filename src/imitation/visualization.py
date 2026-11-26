@@ -101,8 +101,10 @@ def compose_side_by_side(
     camera_preset: str,
     mirror_robot: bool,
     recording: bool = False,
+    stereo_ego_bgr: tuple[np.ndarray, np.ndarray] | None = None,
+    autonomous_mode: bool = False,
 ) -> np.ndarray:
-    """Builds the side-by-side frame (human left, Unitree G1 right) with telemetry HUD."""
+    """Builds the side-by-side frame (human left, Revo humanoid right) with binocular ego PIP and telemetry HUD."""
     target_h = robot_bgr.shape[0]
     if human_bgr.shape[0] != target_h:
         scale = target_h / max(human_bgr.shape[0], 1)
@@ -111,8 +113,33 @@ def compose_side_by_side(
     else:
         human_resized = human_bgr
 
+    robot_panel = robot_bgr.copy()
+
+    # Overlay HumanPlus Binocular Egocentric Stereo Vision PIP in top-right of robot panel
+    if stereo_ego_bgr is not None:
+        l_eye, r_eye = stereo_ego_bgr
+        stereo_bar = np.hstack([l_eye, np.full((l_eye.shape[0], 2, 3), 200, dtype=np.uint8), r_eye])
+        sh, sw = stereo_bar.shape[:2]
+        x1 = robot_panel.shape[1] - 10
+        x0 = max(x1 - sw, 0)
+        y0 = 40
+        y1 = min(y0 + sh, robot_panel.shape[0] - 10)
+        if (x1 - x0) == sw and (y1 - y0) == sh:
+            cv2.rectangle(robot_panel, (x0 - 2, y0 - 18), (x1 + 2, y1 + 2), (24, 28, 36), -1)
+            cv2.putText(
+                robot_panel,
+                "HIT BINOCULAR EGO CAM (L | R)",
+                (x0 + 4, y0 - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (120, 230, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            robot_panel[y0:y1, x0:x1] = stereo_bar
+
     divider = np.full((target_h, 4, 3), 38, dtype=np.uint8)
-    body = np.hstack([human_resized, divider, robot_bgr])
+    body = np.hstack([human_resized, divider, robot_panel])
 
     # Top telemetry bar
     bar_h = 68
@@ -120,7 +147,7 @@ def compose_side_by_side(
     hud = np.full((bar_h, total_w, 3), (22, 24, 28), dtype=np.uint8)
 
     latency_color = (90, 230, 120) if metrics.total_ms < 80.0 else (0, 180, 255) if metrics.total_ms < 120.0 else (60, 80, 255)
-    mode_str = "MIRROR" if mirror_robot else "ANATOMICAL"
+    mode_str = "AUTONOMOUS HIT" if autonomous_mode else ("HST MIRROR" if mirror_robot else "HST ANATOMICAL")
 
     line1 = (
         f"FPS: {metrics.fps:5.1f}  |  "
@@ -136,16 +163,17 @@ def compose_side_by_side(
     )
     rec_tag = "  |  [REC]" if recording else ""
     line2 = (
-        f"Revo 5-Finger Humanoid (39 DoF)  |  Mode: {mode_str}  |  "
+        f"HumanPlus+ Revo (51-DoF Whole-Body)  |  Mode: {mode_str}  |  "
         f"Cam: {camera_preset}  |  {hands_status}  |  "
-        f"Keys: [c]am [m]irror [r]ecord [q]uit{rec_tag}"
+        f"Keys: [a]uto-HIT [e]go-PIP [c]am [m]irror [r]ec [q]uit{rec_tag}"
     )
-    cv2.putText(hud, line2, (14, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 215, 225), 1, cv2.LINE_AA)
+    cv2.putText(hud, line2, (14, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (210, 215, 225), 1, cv2.LINE_AA)
 
     # Panel labels
-    cv2.putText(body, "HUMAN (Webcam + MediaPipe)", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (240, 245, 255), 2, cv2.LINE_AA)
+    left_label = "AUTONOMOUS HIT VISUOMOTOR ROLLOUT" if autonomous_mode else "HUMAN (Webcam + WHAM/HaMeR Prior)"
+    cv2.putText(body, left_label, (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (240, 245, 255), 2, cv2.LINE_AA)
     robot_x0 = human_resized.shape[1] + 18
-    cv2.putText(body, "HUMANOID (Revo 5-Finger MuJoCo)", (robot_x0, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (240, 245, 255), 2, cv2.LINE_AA)
+    cv2.putText(body, "HUMANOID (Revo 51-DoF HST/HIT)", (robot_x0, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (240, 245, 255), 2, cv2.LINE_AA)
 
     # Warning badges (Joint Limits & Occlusion)
     y_warn = target_h - 18
