@@ -1,4 +1,4 @@
-"""Real-time telemetry, evaluation metrics, and dataset trajectory logging."""
+"""Real-time telemetry, evaluation metrics, and force-aware dataset trajectory logging."""
 
 from __future__ import annotations
 
@@ -25,16 +25,21 @@ class FrameMetrics:
     left_hand_detected: bool
     right_hand_detected: bool
     occlusion_warning: bool
+    left_grip_pct: float = 0.0
+    right_grip_pct: float = 0.0
+    left_force_n: float = 0.0
+    right_force_n: float = 0.0
 
 
 class MetricsTracker:
-    """Computes rolling FPS, stage latency, smoothness (jerk), and feasibility rates."""
+    """Computes rolling FPS, stage latency, smoothness (jerk), feasibility rates, and grip force stats."""
 
     def __init__(self, window_size: int = 60) -> None:
         self._frame_times: deque[float] = deque(maxlen=window_size)
         self._latencies_ms: deque[float] = deque(maxlen=window_size)
         self._ik_errors_m: deque[float] = deque(maxlen=window_size)
         self._jerks: deque[float] = deque(maxlen=window_size)
+        self._peak_force_n: float = 0.0
         self._total_frames: int = 0
         self._feasible_frames: int = 0
         self._occluded_frames: int = 0
@@ -59,6 +64,10 @@ class MetricsTracker:
         left_hand_detected: bool,
         right_hand_detected: bool,
         occlusion_warning: bool,
+        left_grip_ratio: float = 0.0,
+        right_grip_ratio: float = 0.0,
+        left_force_n: float = 0.0,
+        right_force_n: float = 0.0,
     ) -> FrameMetrics:
         now = time.perf_counter()
         self._frame_times.append(now)
@@ -71,6 +80,7 @@ class MetricsTracker:
         total_ms = capture_ms + perception_ms + retarget_ms + sim_render_ms
         self._latencies_ms.append(total_ms)
         self._ik_errors_m.append(ik_position_error_m)
+        self._peak_force_n = max(self._peak_force_n, float(left_force_n), float(right_force_n))
 
         mean_jerk = 0.0
         q_arr = np.asarray(q_actual, dtype=np.float64)
@@ -109,6 +119,10 @@ class MetricsTracker:
             left_hand_detected=left_hand_detected,
             right_hand_detected=right_hand_detected,
             occlusion_warning=occlusion_warning,
+            left_grip_pct=float(left_grip_ratio) * 100.0,
+            right_grip_pct=float(right_grip_ratio) * 100.0,
+            left_force_n=float(left_force_n),
+            right_force_n=float(right_force_n),
         )
 
     def summary(self) -> dict[str, float]:
@@ -122,19 +136,21 @@ class MetricsTracker:
             "avg_jerk": float(np.mean(self._jerks)) if self._jerks else 0.0,
             "feasibility_pct": 100.0 * self._feasible_frames / n,
             "occlusion_pct": 100.0 * self._occluded_frames / n,
+            "peak_grip_force_n": float(self._peak_force_n),
         }
 
 
 @dataclass
 class TrajectoryRecorder:
-    """Records synchronized human-to-robot trajectories + binocular egocentric embeddings to `.npz`."""
+    """Records synchronized human-to-robot trajectories + 5-finger grip aperture & force (N) to `.npz`."""
 
     joint_names: list[str]
     timestamps: list[float] = field(default_factory=list)
     human_pose_3d: list[np.ndarray] = field(default_factory=list)
     q_target: list[np.ndarray] = field(default_factory=list)
     q_actual: list[np.ndarray] = field(default_factory=list)
-    ego_visual_embed: list[np.ndarray] = field(default_factory=list)
+    grip_aperture: list[np.ndarray] = field(default_factory=list)  # (2,) [left_grip_ratio, right_grip_ratio]
+    finger_forces_n: list[np.ndarray] = field(default_factory=list)  # (10,) [5 left fingers, 5 right fingers] in N
     ik_error_m: list[float] = field(default_factory=list)
     occlusion_flag: list[bool] = field(default_factory=list)
 
@@ -146,7 +162,10 @@ class TrajectoryRecorder:
         q_actual: np.ndarray,
         ik_error_m: float,
         occlusion_flag: bool,
-        ego_visual_feat: np.ndarray | None = None,
+        left_grip_ratio: float = 0.0,
+        right_grip_ratio: float = 0.0,
+        left_finger_forces_n: np.ndarray | None = None,
+        right_finger_forces_n: np.ndarray | None = None,
     ) -> None:
         self.timestamps.append(float(timestamp))
         if pose_3d is None:
@@ -155,10 +174,10 @@ class TrajectoryRecorder:
             self.human_pose_3d.append(np.asarray(pose_3d, dtype=np.float32))
         self.q_target.append(np.asarray(q_target, dtype=np.float32))
         self.q_actual.append(np.asarray(q_actual, dtype=np.float32))
-        if ego_visual_feat is None:
-            self.ego_visual_embed.append(np.zeros(48, dtype=np.float32))
-        else:
-            self.ego_visual_embed.append(np.asarray(ego_visual_feat, dtype=np.float32))
+        self.grip_aperture.append(np.array([left_grip_ratio, right_grip_ratio], dtype=np.float32))
+        lf = np.zeros(5, dtype=np.float32) if left_finger_forces_n is None else np.asarray(left_finger_forces_n, dtype=np.float32)
+        rf = np.zeros(5, dtype=np.float32) if right_finger_forces_n is None else np.asarray(right_finger_forces_n, dtype=np.float32)
+        self.finger_forces_n.append(np.concatenate([lf, rf]))
         self.ik_error_m.append(float(ik_error_m))
         self.occlusion_flag.append(bool(occlusion_flag))
 
@@ -172,7 +191,8 @@ class TrajectoryRecorder:
             human_pose_3d=np.stack(self.human_pose_3d) if self.human_pose_3d else np.empty((0, 33, 3)),
             q_target=np.stack(self.q_target) if self.q_target else np.empty((0, len(self.joint_names))),
             q_actual=np.stack(self.q_actual) if self.q_actual else np.empty((0, len(self.joint_names))),
-            ego_visual_embed=np.stack(self.ego_visual_embed) if self.ego_visual_embed else np.empty((0, 48)),
+            grip_aperture=np.stack(self.grip_aperture) if self.grip_aperture else np.empty((0, 2)),
+            finger_forces_n=np.stack(self.finger_forces_n) if self.finger_forces_n else np.empty((0, 10)),
             ik_error_m=np.array(self.ik_error_m, dtype=np.float32),
             occlusion_flag=np.array(self.occlusion_flag, dtype=bool),
         )

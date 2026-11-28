@@ -1,9 +1,8 @@
-"""Automated unit & integration tests for the HumanPlus (HST + HIT) 51-DoF Revo 5-Finger pipeline."""
+"""Automated unit & integration tests for the synchronous 51-DoF Revo 5-Finger mimicking pipeline."""
 
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 import numpy as np
 
@@ -11,7 +10,6 @@ from imitation.app import (
     DEFAULT_HAND_MODEL,
     DEFAULT_POSE_MODEL,
     DEFAULT_SCENE_XML,
-    main as app_main,
 )
 from imitation.filters import JointSafetyFilter, OneEuroFilter
 from imitation.metrics import MetricsTracker, TrajectoryRecorder
@@ -53,12 +51,6 @@ from imitation.perception import (
     HandObservation,
     PerceptionResult,
     PoseHandTracker,
-)
-from imitation.policy import (
-    HITActionChunkingPolicy,
-    TemporalShadowingPolicy,
-    train_hit_autonomous_policy_from_npz,
-    train_temporal_policy_from_npz,
 )
 from imitation.retargeting import (
     LEFT_HAND_JOINTS,
@@ -168,7 +160,7 @@ def test_safety_filter_clips_limits_and_velocity() -> None:
     assert abs(rep1.q_safe[0] - rep0.q_safe[0]) <= 2.0 * 0.1 + 1e-6
 
 
-def test_humanplus_hst_whole_body_retargeter_and_5finger_hands() -> None:
+def test_synchronous_whole_body_retargeter_and_5finger_hands() -> None:
     sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=320, render_height=240)
     retargeter = UnitreeG1Retargeter(sim.model, ik_iterations=18, mirror_robot=True)
 
@@ -210,57 +202,40 @@ def test_humanplus_hst_whole_body_retargeter_and_5finger_hands() -> None:
     assert len(LEFT_HAND_JOINTS) == 11
     assert len(RIGHT_HAND_JOINTS) == 11
     assert len(LOWER_BODY_BALANCE_JOINTS) == 12
+
+    # Verify grip closure ratio and 5-finger impedance force (N) increase strongly when fist closes
+    tel_open = sim.apply_controlled_joints(
+        retargeter.qpos_indices,
+        res_open.q_controlled,
+        left_grip_ratio=res_open.left_grip_ratio,
+        right_grip_ratio=res_open.right_grip_ratio,
+    )
+    tel_closed = sim.apply_controlled_joints(
+        retargeter.qpos_indices,
+        res_closed.q_controlled,
+        left_grip_ratio=res_closed.left_grip_ratio,
+        right_grip_ratio=res_closed.right_grip_ratio,
+    )
+    assert tel_closed.left_grip_ratio > tel_open.left_grip_ratio + 0.4
+    assert tel_closed.right_grip_ratio > tel_open.right_grip_ratio + 0.4
+    assert tel_closed.left_total_force_n > 20.0
+    assert tel_closed.right_total_force_n > 20.0
+    assert tel_open.left_total_force_n < 2.0
+
+    # Verify low-confidence gating: when arm visibility drops (< 0.2), hallucinated perturbations
+    # do NOT move the robot arm
+    obs_low_conf = _build_pose_obs(
+        l_el_offset=[0.35, -0.35, -0.45],
+        l_wr_offset=[0.30, -0.30, -0.40],
+        r_el_offset=[-0.35, -0.35, -0.45],
+        r_wr_offset=[-0.30, -0.30, -0.40],
+    )
+    obs_low_conf.pose_visibility[:] = 0.1
+    res_frozen = retargeter.retarget(obs_low_conf)
+    l_arm_idxs = [retargeter.joint_names.index(n) for n in ["left_shoulder_pitch_joint", "left_elbow_joint"]]
+    assert np.allclose(res_frozen.q_controlled[l_arm_idxs], res_closed.q_controlled[l_arm_idxs], atol=1e-5)
+
     sim.close()
-
-
-def test_humanplus_hst_and_hit_policies_and_autonomous_cli(tmp_path: Path) -> None:
-    os.environ.setdefault("MUJOCO_GL", "egl")
-    out_npz = tmp_path / "demo_traj.npz"
-
-    # Record a 12-frame synthetic trajectory with binocular ego visual embeddings
-    rec = TrajectoryRecorder(joint_names=[f"j{i}" for i in range(39)])
-    for i in range(12):
-        pose = np.zeros((33, 3), dtype=np.float32)
-        pose[11] = [0.17, -0.48, 0.0]
-        pose[12] = [-0.17, -0.48, 0.0]
-        pose[23] = [0.11, 0.0, 0.0]
-        pose[24] = [-0.11, 0.0, 0.0]
-        q_t = np.sin(np.linspace(0, 1, 39) + i * 0.1).astype(np.float32) * 0.2
-        q_a = q_t * 0.95
-        ego = np.cos(np.linspace(0, 1, 48) + i * 0.05).astype(np.float32)
-        rec.append(i / 30.0, pose, q_t, q_a, 0.005, False, ego_visual_feat=ego)
-    rec.save(out_npz)
-
-    # 1. Train HST TemporalShadowingPolicy
-    hst_path = tmp_path / "hst_policy.npz"
-    hst_pol, hst_stats = train_temporal_policy_from_npz([out_npz], window_size=3)
-    assert hst_stats["num_samples"] == 12.0
-    hst_pol.save(hst_path)
-    loaded_hst = TemporalShadowingPolicy.load(hst_path)
-    assert loaded_hst.predict( np.zeros((33, 3)), np.zeros(39)).shape == (39,)
-
-    # 2. Train HIT Action-Chunking Transformer Policy
-    hit_path = tmp_path / "hit_policy.npz"
-    hit_pol, hit_stats = train_hit_autonomous_policy_from_npz([out_npz], history_len=4, chunk_size=5)
-    assert hit_stats["num_samples"] == 12.0
-    assert hit_stats["chunk_size"] == 5.0
-    hit_pol.save(hit_path)
-    loaded_hit = HITActionChunkingPolicy.load(hit_path)
-    assert loaded_hit.step_autonomous(np.zeros(39), np.zeros(48)).shape == (39,)
-
-    # 3. Verify CLI autonomous HIT rollout with binocular egocentric vision
-    auto_mp4 = tmp_path / "hit_auto.mp4"
-    rc_auto = app_main([
-        "--autonomous-hit",
-        "--hit-policy", str(hit_path),
-        "--headless",
-        "--max-frames", "8",
-        "--width", "320",
-        "--height", "240",
-        "--output-video", str(auto_mp4),
-    ])
-    assert rc_auto == 0
-    assert auto_mp4.exists() and auto_mp4.stat().st_size > 1000
 
 
 def test_mediapipe_models_load_and_run_on_blank_frame() -> None:

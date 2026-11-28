@@ -1,8 +1,4 @@
-"""HumanPlus HST (Humanoid Shadowing) & HIT (Humanoid Imitation Transformer) Application.
-
-Default mode: Live Webcam -> HST 51-DoF Whole-Body + Revo 5-Finger Shadowing with Binocular Egocentric Vision.
-Press 'a' at any time in the live window to switch to Autonomous HIT Action-Chunking execution!
-"""
+"""Real-Time Synchronous HumanPlus Whole-Body (51-DoF + Revo 5-Finger) Mimicking Application."""
 
 from __future__ import annotations
 
@@ -17,13 +13,7 @@ import numpy as np
 
 from imitation.filters import JointSafetyFilter
 from imitation.metrics import MetricsTracker, TrajectoryRecorder
-from imitation.perception import PerceptionResult, PoseHandTracker
-from imitation.policy import (
-    HITActionChunkingPolicy,
-    TemporalShadowingPolicy,
-    train_hit_autonomous_policy_from_npz,
-    train_temporal_policy_from_npz,
-)
+from imitation.perception import PoseHandTracker
 from imitation.retargeting import UnitreeG1Retargeter
 from imitation.sim import CAMERA_PRESETS, UnitreeG1Simulator
 from imitation.visualization import compose_side_by_side, draw_skeleton_overlay
@@ -73,7 +63,7 @@ class _LatestCameraReader:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="HumanPlus HST (Live Webcam Shadowing) & HIT (Autonomous Action-Chunking Transformer) Pipeline."
+        description="Real-time synchronous 51-DoF Whole-Body + Revo 5-Finger Humanoid Mimicking."
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -88,11 +78,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to an input video file or phone IP camera stream URL (e.g. http://192.168.1.5:8080/video).",
     )
-    source.add_argument(
-        "--autonomous-hit",
-        action="store_true",
-        help="Start directly in 100%% Autonomous HIT Visuomotor Rollout mode (no webcam required).",
-    )
     parser.add_argument(
         "--scene-xml",
         type=Path,
@@ -106,7 +91,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--hand-stride",
         type=int,
         default=3,
-        help="Run hand landmark detection every Nth frame with kinematic prediction in between (default: 3).",
+        help="Run hand landmark detection every Nth frame (default: 3).",
     )
     parser.add_argument(
         "--no-mirror-robot",
@@ -138,38 +123,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--save-trajectory",
         type=Path,
         default=None,
-        help="Optional path to save synchronized `.npz` human/robot/ego-vision demonstration dataset.",
+        help="Optional path to save synchronized `.npz` human/robot trajectory dataset.",
     )
     parser.add_argument(
-        "--hst-policy",
-        type=Path,
-        default=None,
-        help="Optional trained HST TemporalShadowingPolicy `.npz` weights to apply during live shadowing.",
-    )
-    parser.add_argument(
-        "--train-hst",
-        type=Path,
-        nargs="+",
-        default=None,
-        help="Train an HST TemporalShadowingPolicy from `.npz` trajectory files.",
-    )
-    parser.add_argument(
-        "--hit-policy",
-        type=Path,
-        default=None,
-        help="Path to a trained HumanPlus HIT Action-Chunking Policy `.npz` file.",
-    )
-    parser.add_argument(
-        "--train-hit",
-        type=Path,
-        nargs="+",
-        default=None,
-        help="Train an autonomous HumanPlus HIT Action-Chunking Transformer from `.npz` demonstrations.",
-    )
-    parser.add_argument(
-        "--no-ego-pip",
+        "--ego-pip",
         action="store_true",
-        help="Hide the binocular egocentric head-camera Picture-in-Picture overlay.",
+        help="Show the binocular egocentric head-camera Picture-in-Picture overlay (or press 'e' live).",
     )
     parser.add_argument(
         "--gl",
@@ -182,87 +141,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-
-    if args.train_hst:
-        out_hst_path = args.hst_policy or (PROJECT_ROOT / "outputs" / "temporal_policy.npz")
-        hst_pol, hst_stats = train_temporal_policy_from_npz(args.train_hst)
-        saved_hst = hst_pol.save(out_hst_path)
-        print(
-            f"[HST Shadowing Policy Trained] {saved_hst} | "
-            f"samples={int(hst_stats['num_samples'])} | "
-            f"residual_rmse={hst_stats['residual_rmse_rad']:.4f} rad"
-        )
-        if args.video is None and not args.autonomous_hit and not args.train_hit:
-            return 0
-
-    if args.train_hit:
-        out_hit_path = args.hit_policy or (PROJECT_ROOT / "outputs" / "hit_policy.npz")
-        hit_pol, hit_stats = train_hit_autonomous_policy_from_npz(args.train_hit)
-        saved_hit = hit_pol.save(out_hit_path)
-        print(
-            f"[HIT Action-Chunking Transformer Trained] {saved_hit} | "
-            f"samples={int(hit_stats['num_samples'])} | "
-            f"chunk_size={int(hit_stats['chunk_size'])} | "
-            f"chunk_rmse={hit_stats['chunk_rmse_rad']:.4f} rad"
-        )
-        if args.video is None and not args.autonomous_hit:
-            return 0
-
-    hst_policy_path = args.hst_policy or (PROJECT_ROOT / "outputs" / "temporal_policy.npz")
-    active_hst_policy: TemporalShadowingPolicy | None = None
-    if hst_policy_path is not None and hst_policy_path.exists():
-        try:
-            active_hst_policy = TemporalShadowingPolicy.load(hst_policy_path)
-        except Exception:
-            active_hst_policy = None
-
-    hit_policy_path = args.hit_policy or (PROJECT_ROOT / "outputs" / "hit_policy.npz")
-    active_hit_policy: HITActionChunkingPolicy | None = None
-    if hit_policy_path is not None and hit_policy_path.exists():
-        try:
-            active_hit_policy = HITActionChunkingPolicy.load(hit_policy_path)
-        except Exception:
-            active_hit_policy = None
-
-    autonomous_mode = bool(args.autonomous_hit)
-    if autonomous_mode and active_hit_policy is None:
-        raise RuntimeError(
-            "Autonomous HIT mode requested (--autonomous-hit), but no trained HIT policy found. "
-            "Train one first with `--train-hit outputs/input1_traj.npz`."
-        )
-    show_ego_pip = not args.no_ego_pip
+    show_ego_pip = bool(args.ego_pip)
 
     if args.gl != "auto":
         os.environ["MUJOCO_GL"] = args.gl
     elif "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "egl"
 
-    cap: cv2.VideoCapture | None = None
-    live_reader: _LatestCameraReader | None = None
-    if not autonomous_mode:
-        src = args.video if args.video is not None else args.camera
-        is_live_stream = args.video is None or str(args.video).startswith(
-            ("http://", "https://", "rtsp://", "/dev/video")
-        )
-        cap = cv2.VideoCapture(src)
-        if not cap.isOpened():
-            raise RuntimeError(f"Could not open webcam or video source: {src}")
-        if is_live_stream:
-            if args.video is None:
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            live_reader = _LatestCameraReader(cap)
+    src = args.video if args.video is not None else args.camera
+    is_live_stream = args.video is None or str(args.video).startswith(
+        ("http://", "https://", "rtsp://")
+    ) or (isinstance(src, str) and src.startswith("/dev/video"))
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open webcam or video source: {src}")
 
-    tracker: PoseHandTracker | None = None
-    if not autonomous_mode:
-        tracker = PoseHandTracker(
-            args.pose_model,
-            args.hand_model,
-            enable_hands=not args.no_hands,
-            hand_stride=args.hand_stride,
-        )
+    live_reader: _LatestCameraReader | None = None
+    if is_live_stream:
+        if args.video is None:
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        live_reader = _LatestCameraReader(cap)
+
+    tracker = PoseHandTracker(
+        args.pose_model,
+        args.hand_model,
+        enable_hands=not args.no_hands,
+        hand_stride=args.hand_stride,
+    )
 
     sim = UnitreeG1Simulator(
         args.scene_xml,
@@ -291,10 +199,9 @@ def main(argv: list[str] | None = None) -> int:
     is_recording = recorder is not None
     video_writer: cv2.VideoWriter | None = None
 
-    window_name = "HumanPlus HST (Shadowing) & HIT (Autonomous Action-Chunking)"
+    window_name = "Real-Time Synchronous Humanoid Mimicking (51-DoF + Revo 5-Finger)"
     frame_idx = 0
     t_start = time.perf_counter()
-    current_q_safe = retargeter.neutral_controlled_q()
     cached_stereo_ego: tuple[np.ndarray, np.ndarray] | None = None
 
     try:
@@ -303,100 +210,39 @@ def main(argv: list[str] | None = None) -> int:
                 break
 
             t0 = time.perf_counter()
-            if autonomous_mode and active_hit_policy is not None:
-                sim_t = frame_idx / 30.0
-                timestamp = sim_t
-                frame_bgr = np.full((args.height, args.width, 3), (26, 30, 38), dtype=np.uint8)
-                cv2.putText(
-                    frame_bgr,
-                    "HIT AUTONOMOUS ACTION-CHUNKING POLICY",
-                    (18, args.height // 2 - 20),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.62,
-                    (110, 230, 175),
-                    2,
-                    cv2.LINE_AA,
-                )
-                cv2.putText(
-                    frame_bgr,
-                    f"Temporal Ensemble Chunk K={active_hit_policy.chunk_size} | Step={frame_idx}",
-                    (18, args.height // 2 + 16),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.50,
-                    (190, 210, 230),
-                    1,
-                    cv2.LINE_AA,
-                )
-                obs = PerceptionResult(
-                    pose_detected=True,
-                    pose_2d=None,
-                    pose_3d=None,
-                    pose_visibility=None,
-                    left_hand=None,
-                    right_hand=None,
-                    occlusion_warning=False,
-                )
-                t_cap = time.perf_counter()
-                t_perc = t_cap
+            if live_reader is not None:
+                ok, raw_frame = live_reader.read()
             else:
-                assert cap is not None and tracker is not None
-                if live_reader is not None:
-                    ok, raw_frame = live_reader.read()
-                else:
-                    ok, raw_frame = cap.read()
-                if not ok or raw_frame is None:
-                    break
-                mirrored = args.video is None
-                frame_bgr = cv2.flip(raw_frame, 1) if mirrored else raw_frame
-                t_cap = time.perf_counter()
+                ok, raw_frame = cap.read()
+            if not ok or raw_frame is None:
+                break
+            mirrored = args.video is None
+            frame_bgr = cv2.flip(raw_frame, 1) if mirrored else raw_frame
+            t_cap = time.perf_counter()
 
-                timestamp = t_cap - t_start
-                obs = tracker.process(frame_bgr, timestamp_ms=int(timestamp * 1000.0), mirrored=mirrored)
-                t_perc = time.perf_counter()
+            timestamp = t_cap - t_start
+            obs = tracker.process(frame_bgr, timestamp_ms=int(timestamp * 1000.0), mirrored=mirrored)
+            t_perc = time.perf_counter()
 
-            # Compute binocular egocentric visual feature embedding
-            if (show_ego_pip or autonomous_mode) and (frame_idx % 3 == 0 or cached_stereo_ego is None):
-                cached_stereo_ego = sim.render_binocular_ego_bgr()
-            ego_visual_feat = sim.extract_ego_visual_embedding(cached_stereo_ego)
-
-            # HumanPlus HST Teleoperation Shadowing OR Autonomous HIT Action-Chunking Step
-            if autonomous_mode and active_hit_policy is not None:
-                q_hit = active_hit_policy.step_autonomous(current_q_safe, ego_visual_feat)
-                q_target_raw = np.clip(q_hit, retargeter.lower_limits, retargeter.upper_limits)
-                ik_err_m = 0.0
-                q_lower = retargeter._last_lower_body_q
-                pelvis_z = retargeter._last_pelvis_z_offset
-                pelvis_xy = retargeter._last_pelvis_xy_offset
-            else:
-                retarget_res = retargeter.retarget(obs)
-                q_target_raw = (
-                    np.clip(
-                        active_hst_policy.predict(obs.pose_3d, retarget_res.q_controlled),
-                        retargeter.lower_limits,
-                        retargeter.upper_limits,
-                    )
-                    if active_hst_policy is not None
-                    else retarget_res.q_controlled
-                )
-                ik_err_m = retarget_res.ik_position_error_m
-                q_lower = retarget_res.q_lower_body
-                pelvis_z = retarget_res.pelvis_z_offset
-                pelvis_xy = retarget_res.pelvis_xy_offset
-
-            safety_rep = safety.apply(q_target_raw, timestamp=timestamp)
-            current_q_safe = safety_rep.q_safe.copy()
+            # Synchronous 51-DoF whole-body retargeting + anti-vibration safety filter
+            retarget_res = retargeter.retarget(obs)
+            safety_rep = safety.apply(retarget_res.q_controlled, timestamp=timestamp)
             t_ret = time.perf_counter()
 
-            # Apply 51-DoF whole-body with PD motor dynamics & render
-            sim.apply_controlled_joints(
+            # Apply to welded standing humanoid, compute 5-finger grip force telemetry, and render
+            force_tel = sim.apply_controlled_joints(
                 retargeter.qpos_indices,
                 safety_rep.q_safe,
                 lower_body_qpos_indices=retargeter.lower_body_qpos_indices,
-                lower_body_q_values=q_lower,
-                pelvis_z_offset=pelvis_z,
-                pelvis_xy_offset=pelvis_xy,
+                lower_body_q_values=retarget_res.q_lower_body,
+                pelvis_z_offset=retarget_res.pelvis_z_offset,
+                pelvis_xy_offset=retarget_res.pelvis_xy_offset,
+                left_grip_ratio=retarget_res.left_grip_ratio,
+                right_grip_ratio=retarget_res.right_grip_ratio,
             )
             robot_bgr = sim.render_bgr()
+            if show_ego_pip and (frame_idx % 3 == 0 or cached_stereo_ego is None):
+                cached_stereo_ego = sim.render_binocular_ego_bgr()
             t_sim = time.perf_counter()
 
             frame_metrics = metrics_tracker.update(
@@ -406,23 +252,30 @@ def main(argv: list[str] | None = None) -> int:
                 perception_ms=(t_perc - t_cap) * 1000.0,
                 retarget_ms=(t_ret - t_perc) * 1000.0,
                 sim_render_ms=(t_sim - t_ret) * 1000.0,
-                ik_position_error_m=ik_err_m,
+                ik_position_error_m=retarget_res.ik_position_error_m,
                 joint_limit_warnings=safety_rep.clipped_joint_names,
                 pose_detected=obs.pose_detected,
                 left_hand_detected=obs.left_hand is not None,
                 right_hand_detected=obs.right_hand is not None,
                 occlusion_warning=obs.occlusion_warning,
+                left_grip_ratio=force_tel.left_grip_ratio,
+                right_grip_ratio=force_tel.right_grip_ratio,
+                left_force_n=force_tel.left_total_force_n,
+                right_force_n=force_tel.right_total_force_n,
             )
 
             if is_recording and recorder is not None:
                 recorder.append(
                     timestamp=timestamp,
                     pose_3d=obs.pose_3d,
-                    q_target=q_target_raw,
+                    q_target=retarget_res.q_controlled,
                     q_actual=safety_rep.q_safe,
-                    ik_error_m=ik_err_m,
+                    ik_error_m=retarget_res.ik_position_error_m,
                     occlusion_flag=obs.occlusion_warning,
-                    ego_visual_feat=ego_visual_feat,
+                    left_grip_ratio=force_tel.left_grip_ratio,
+                    right_grip_ratio=force_tel.right_grip_ratio,
+                    left_finger_forces_n=force_tel.left_finger_forces_n,
+                    right_finger_forces_n=force_tel.right_finger_forces_n,
                 )
 
             human_vis = draw_skeleton_overlay(frame_bgr, obs)
@@ -434,7 +287,6 @@ def main(argv: list[str] | None = None) -> int:
                 mirror_robot=retargeter.mirror_robot,
                 recording=is_recording,
                 stereo_ego_bgr=cached_stereo_ego if show_ego_pip else None,
-                autonomous_mode=autonomous_mode,
             )
 
             if args.output_video is not None:
@@ -456,10 +308,6 @@ def main(argv: list[str] | None = None) -> int:
                     retargeter.mirror_robot = not retargeter.mirror_robot
                 elif key == ord("e"):
                     show_ego_pip = not show_ego_pip
-                elif key == ord("a"):
-                    if active_hit_policy is not None:
-                        autonomous_mode = not autonomous_mode
-                        active_hit_policy.reset()
                 elif key == ord("r"):
                     if not is_recording:
                         recorder = TrajectoryRecorder(joint_names=retargeter.joint_names)
@@ -478,10 +326,9 @@ def main(argv: list[str] | None = None) -> int:
             video_writer.release()
         if live_reader is not None:
             live_reader.release()
-        elif cap is not None:
+        else:
             cap.release()
-        if tracker is not None:
-            tracker.close()
+        tracker.close()
         sim.close()
         if not args.headless:
             cv2.destroyAllWindows()
@@ -491,13 +338,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[Saved trajectory] {saved} ({len(recorder.timestamps)} frames)")
 
     summary = metrics_tracker.summary()
-    print("\n=== HumanPlus Evaluation Summary ===")
+    print("\n=== Session Evaluation Summary ===")
     print(f"Frames processed : {int(summary['total_frames'])}")
     print(f"Avg latency      : {summary['avg_latency_ms']:.2f} ms")
     print(f"Avg IK error     : {summary['avg_ik_error_cm']:.2f} cm")
     print(f"Avg joint jerk   : {summary['avg_jerk']:.2f} rad/s^3")
     print(f"Feasibility rate : {summary['feasibility_pct']:.1f} %")
     print(f"Occlusion rate   : {summary['occlusion_pct']:.1f} %")
+    print(f"Peak grip force  : {summary['peak_grip_force_n']:.1f} N")
     return 0
 
 

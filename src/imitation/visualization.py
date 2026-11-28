@@ -153,9 +153,11 @@ def compose_side_by_side(
         f"FPS: {metrics.fps:5.1f}  |  "
         f"Latency: {metrics.total_ms:5.1f} ms "
         f"(Pose {metrics.perception_ms:4.1f} / IK {metrics.retarget_ms:3.1f} / Sim {metrics.sim_render_ms:4.1f})  |  "
-        f"IK Err: {metrics.ik_position_error_m * 100.0:4.1f} cm"
+        f"IK Err: {metrics.ik_position_error_m * 100.0:4.1f} cm  |  "
+        f"Grip L:{metrics.left_grip_pct:3.0f}% ({metrics.left_force_n:4.1f}N) "
+        f"R:{metrics.right_grip_pct:3.0f}% ({metrics.right_force_n:4.1f}N)"
     )
-    cv2.putText(hud, line1, (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.56, latency_color, 1, cv2.LINE_AA)
+    cv2.putText(hud, line1, (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.50, latency_color, 1, cv2.LINE_AA)
 
     hands_status = (
         f"Hands: L={'ON' if metrics.left_hand_detected else '--'} "
@@ -163,17 +165,16 @@ def compose_side_by_side(
     )
     rec_tag = "  |  [REC]" if recording else ""
     line2 = (
-        f"HumanPlus+ Revo (51-DoF Whole-Body)  |  Mode: {mode_str}  |  "
+        f"Revo 51-DoF Whole-Body + 5-Finger  |  Mode: {mode_str}  |  "
         f"Cam: {camera_preset}  |  {hands_status}  |  "
-        f"Keys: [a]uto-HIT [e]go-PIP [c]am [m]irror [r]ec [q]uit{rec_tag}"
+        f"Keys: [c]am [m]irror [e]go-PIP [r]ec [q]uit{rec_tag}"
     )
     cv2.putText(hud, line2, (14, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (210, 215, 225), 1, cv2.LINE_AA)
 
     # Panel labels
-    left_label = "AUTONOMOUS HIT VISUOMOTOR ROLLOUT" if autonomous_mode else "HUMAN (Webcam + WHAM/HaMeR Prior)"
-    cv2.putText(body, left_label, (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (240, 245, 255), 2, cv2.LINE_AA)
+    cv2.putText(body, "HUMAN (Live Camera + MediaPipe)", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (240, 245, 255), 2, cv2.LINE_AA)
     robot_x0 = human_resized.shape[1] + 18
-    cv2.putText(body, "HUMANOID (Revo 51-DoF HST/HIT)", (robot_x0, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (240, 245, 255), 2, cv2.LINE_AA)
+    cv2.putText(body, "HUMANOID (Revo 51-DoF Synchronous Mimic)", (robot_x0, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (240, 245, 255), 2, cv2.LINE_AA)
 
     # Warning badges (Joint Limits & Occlusion)
     y_warn = target_h - 18
