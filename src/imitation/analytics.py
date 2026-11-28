@@ -45,9 +45,12 @@ import numpy as np
 
 from imitation.dataset import (
     ALWAYS_FINITE_NUMERIC_SIGNALS,
+    COLLECTION_PROTOCOL_CATEGORIES,
     DemonstrationQualityAssessor,
+    EpisodeMotionCharacteristics,
     EpisodeValidator,
     QualityThresholds,
+    compute_episode_motion_characteristics,
     compute_file_sha256,
 )
 
@@ -329,6 +332,60 @@ class ReadinessAssessmentReport:
 
 
 @dataclass
+class WorkspaceAndHandDiversitySummary:
+    """Phase-5 Extended Dataset Diversity Analysis: 3D Workspace, Arm Configurations, 5-Finger Hand Articulation, Hand Observation Availability, Speed Tiers & Protocol Coverage."""
+
+    episodes_with_3d_pose_workspace: int
+    left_wrist_span_xyz_m: list[float]  # [dx, dy, dz] across dataset
+    right_wrist_span_xyz_m: list[float]  # [dx, dy, dz] across dataset
+    combined_workspace_bounding_volume_m3: float
+    mean_episode_wrist_max_span_m: float
+    min_episode_wrist_max_span_m: float
+    max_episode_wrist_max_span_m: float
+
+    # Arm configuration diversity
+    bilateral_symmetric_episodes_count: int
+    asymmetric_bimanual_episodes_count: int
+    low_excursion_arm_episodes_count: int
+    mean_arm_rom_rad: float
+    max_arm_rom_rad: float
+    mean_arm_asymmetry_index: float
+
+    # 5-Finger hand articulation & raw 3D hand observation availability
+    episodes_with_active_retargeted_hand_joints: int
+    episodes_with_raw_3d_hand_landmarks: int
+    raw_left_hand_3d_frame_availability_pct: float
+    raw_right_hand_3d_frame_availability_pct: float
+    raw_any_hand_3d_frame_availability_pct: float
+    missing_raw_hand_3d_frame_frequency_pct: float
+    mean_retargeted_hand_rom_rad: float
+    max_retargeted_hand_rom_rad: float
+    total_hand_open_close_reversals: int
+
+    # Speed tier distribution
+    slow_tier_episodes_count: int
+    moderate_tier_episodes_count: int
+    fast_tier_episodes_count: int
+    slow_frame_fraction_pct: float
+    moderate_frame_fraction_pct: float
+    fast_frame_fraction_pct: float
+
+    # Quality score distribution across unique episodes
+    quality_score_mean: float
+    quality_score_median: float
+    quality_score_min: float
+    quality_score_max: float
+    quality_score_p25: float
+    quality_score_p75: float
+
+    # Collection protocol category coverage (category_id -> count of unique accepted episodes satisfying criterion)
+    protocol_category_episode_counts: dict[str, int] = field(default_factory=dict)
+    per_episode_motion_characteristics: dict[str, dict[str, object]] = field(default_factory=dict)
+    temporal_imitation_readiness_verdict: str = ""
+    quantity_vs_diversity_assessment: str = ""
+
+
+@dataclass
 class CompleteDatasetAuditReport:
     """Top-level result produced by `analyze_dataset_readiness`."""
 
@@ -342,6 +399,7 @@ class CompleteDatasetAuditReport:
     duplicate_analysis: DuplicateAnalysisReport
     split_manifest: DatasetSplitManifest
     readiness: ReadinessAssessmentReport
+    workspace_and_hand_diversity: WorkspaceAndHandDiversitySummary | None = None
 
 
 def _compute_trajectory_content_sha256(npz_data: dict[str, np.ndarray]) -> str:
@@ -1080,6 +1138,248 @@ def _analyze_joint_coverage_and_motion(
     )
 
 
+def _analyze_workspace_arm_hand_and_protocol_diversity(
+    unique_records: list[EpisodeSummaryRecord],
+    loaded_payloads: dict[str, dict[str, np.ndarray]],
+    split_manifest: DatasetSplitManifest,
+) -> WorkspaceAndHandDiversitySummary:
+    """Phase-5 Extended Dataset Diversity Analysis: 3D Workspace, Arm Configurations, 5-Finger Hand Articulation, Hand Observation Availability, Speed Distribution & Protocol Coverage."""
+    cat_counts: dict[str, int] = {spec.category_id: 0 for spec in COLLECTION_PROTOCOL_CATEGORIES}
+    per_ep_chars: dict[str, dict[str, object]] = {}
+
+    if not unique_records:
+        return WorkspaceAndHandDiversitySummary(
+            episodes_with_3d_pose_workspace=0,
+            left_wrist_span_xyz_m=[0.0, 0.0, 0.0],
+            right_wrist_span_xyz_m=[0.0, 0.0, 0.0],
+            combined_workspace_bounding_volume_m3=0.0,
+            mean_episode_wrist_max_span_m=0.0,
+            min_episode_wrist_max_span_m=0.0,
+            max_episode_wrist_max_span_m=0.0,
+            bilateral_symmetric_episodes_count=0,
+            asymmetric_bimanual_episodes_count=0,
+            low_excursion_arm_episodes_count=0,
+            mean_arm_rom_rad=0.0,
+            max_arm_rom_rad=0.0,
+            mean_arm_asymmetry_index=0.0,
+            episodes_with_active_retargeted_hand_joints=0,
+            episodes_with_raw_3d_hand_landmarks=0,
+            raw_left_hand_3d_frame_availability_pct=0.0,
+            raw_right_hand_3d_frame_availability_pct=0.0,
+            raw_any_hand_3d_frame_availability_pct=0.0,
+            missing_raw_hand_3d_frame_frequency_pct=100.0,
+            mean_retargeted_hand_rom_rad=0.0,
+            max_retargeted_hand_rom_rad=0.0,
+            total_hand_open_close_reversals=0,
+            slow_tier_episodes_count=0,
+            moderate_tier_episodes_count=0,
+            fast_tier_episodes_count=0,
+            slow_frame_fraction_pct=0.0,
+            moderate_frame_fraction_pct=0.0,
+            fast_frame_fraction_pct=0.0,
+            quality_score_mean=0.0,
+            quality_score_median=0.0,
+            quality_score_min=0.0,
+            quality_score_max=0.0,
+            quality_score_p25=0.0,
+            quality_score_p75=0.0,
+            protocol_category_episode_counts=cat_counts,
+            per_episode_motion_characteristics={},
+            temporal_imitation_readiness_verdict="INSUFFICIENT: Empty dataset.",
+            quantity_vs_diversity_assessment="No episodes available.",
+        )
+
+    all_lw_rel: list[np.ndarray] = []
+    all_rw_rel: list[np.ndarray] = []
+    ep_wrist_spans: list[float] = []
+    ws_eps = 0
+
+    bilat_cnt = 0
+    asym_cnt = 0
+    low_arm_cnt = 0
+    arm_roms: list[float] = []
+    arm_max_roms: list[float] = []
+    arm_asyms: list[float] = []
+
+    active_hand_eps = 0
+    raw_hand_eps = 0
+    total_frames = 0
+    lh_raw_frames = 0
+    rh_raw_frames = 0
+    any_raw_frames = 0
+    hand_roms: list[float] = []
+    hand_max_roms: list[float] = []
+    total_hand_revs = 0
+
+    slow_eps = 0
+    mod_eps = 0
+    fast_eps = 0
+    slow_f = 0
+    mod_f = 0
+    fast_f = 0
+
+    q_scores = [r.quality_score for r in unique_records]
+
+    for rec in unique_records:
+        d = loaded_payloads.get(rec.episode_id, {})
+        mc = compute_episode_motion_characteristics(d)
+        per_ep_chars[rec.episode_id] = asdict(mc)
+
+        if rec.is_valid and rec.quality_classification == "accepted":
+            for cid in mc.verified_protocol_categories:
+                if cid in cat_counts:
+                    cat_counts[cid] += 1
+
+        if mc.wrist_3d_max_span_m > 0.0:
+            ws_eps += 1
+            ep_wrist_spans.append(mc.wrist_3d_max_span_m)
+            if "human_pose_3d" in d:
+                p3d = np.asarray(d["human_pose_3d"], dtype=np.float64)
+                if p3d.ndim == 3 and p3d.shape[1] >= 17 and len(p3d) >= 2:
+                    fin_f = np.all(np.isfinite(p3d[:, [11, 12, 15, 16], :]), axis=(1, 2))
+                    if np.any(fin_f):
+                        pv = p3d[fin_f]
+                        sh_mid = 0.5 * (pv[:, 11, :] + pv[:, 12, :])
+                        all_lw_rel.append(pv[:, 15, :] - sh_mid)
+                        all_rw_rel.append(pv[:, 16, :] - sh_mid)
+
+        if mc.arm_configuration_type == "bilateral_symmetric":
+            bilat_cnt += 1
+        elif mc.arm_configuration_type == "asymmetric_bimanual":
+            asym_cnt += 1
+        else:
+            low_arm_cnt += 1
+        arm_roms.append(mc.arm_rom_mean_rad)
+        arm_max_roms.append(mc.arm_rom_max_rad)
+        arm_asyms.append(mc.arm_asymmetry_index)
+
+        if mc.hand_rom_mean_rad >= 0.15:
+            active_hand_eps += 1
+        if mc.any_hand_3d_visibility_ratio > 0.0:
+            raw_hand_eps += 1
+        total_frames += mc.num_frames
+        lh_raw_frames += int(round(mc.left_hand_3d_visibility_ratio * mc.num_frames))
+        rh_raw_frames += int(round(mc.right_hand_3d_visibility_ratio * mc.num_frames))
+        any_raw_frames += int(round(mc.any_hand_3d_visibility_ratio * mc.num_frames))
+        hand_roms.append(mc.hand_rom_mean_rad)
+        hand_max_roms.append(mc.hand_rom_max_rad)
+        total_hand_revs += mc.hand_transition_reversals
+
+        if mc.measured_speed_tier == "slow":
+            slow_eps += 1
+        elif mc.measured_speed_tier == "fast":
+            fast_eps += 1
+        else:
+            mod_eps += 1
+
+        # Frame-level speed distribution
+        if "q_actual" in d and "timestamps" in d and len(d["timestamps"]) >= 2:
+            qa = np.asarray(d["q_actual"], dtype=np.float64)
+            ts = np.asarray(d["timestamps"], dtype=np.float64)
+            if len(qa) == len(ts) and np.all(np.isfinite(qa)) and np.all(np.isfinite(ts)):
+                dts = np.maximum(np.diff(ts), 1e-4)[:, None]
+                f_spd = np.mean(np.abs(np.diff(qa, axis=0) / dts), axis=1)
+                slow_f += int(np.sum(f_spd < 0.25))
+                mod_f += int(np.sum((f_spd >= 0.25) & (f_spd < 0.35)))
+                fast_f += int(np.sum(f_spd >= 0.35))
+
+    if all_lw_rel and all_rw_rel:
+        cat_lw = np.vstack(all_lw_rel)
+        cat_rw = np.vstack(all_rw_rel)
+        lw_span = [round(float(x), 4) for x in np.ptp(cat_lw, axis=0)]
+        rw_span = [round(float(x), 4) for x in np.ptp(cat_rw, axis=0)]
+        both_all = np.vstack([cat_lw, cat_rw])
+        comb_vol = float(np.prod(np.maximum(np.ptp(both_all, axis=0), 1e-4)))
+    else:
+        lw_span = [0.0, 0.0, 0.0]
+        rw_span = [0.0, 0.0, 0.0]
+        comb_vol = 0.0
+
+    tot_f_spd = max(slow_f + mod_f + fast_f, 1)
+    tot_f_all = max(total_frames, 1)
+    raw_any_pct = 100.0 * any_raw_frames / tot_f_all
+    missing_raw_hand_pct = 100.0 - raw_any_pct
+
+    q_pcts = np.percentile(q_scores, [25, 50, 75])
+    covered_cats = sum(1 for spec in COLLECTION_PROTOCOL_CATEGORIES if cat_counts.get(spec.category_id, 0) > 0)
+
+    qty_vs_div = (
+        f"Data Quantity: {len(unique_records)} unique demonstration episodes ({total_frames} frames, "
+        f"{split_manifest.total_unique_clusters} unique duplicate-free clusters). "
+        f"Kinematic Diversity: {covered_cats}/{len(COLLECTION_PROTOCOL_CATEGORIES)} collection protocol categories represented "
+        f"(slow={slow_eps}, moderate={mod_eps}, fast={fast_eps} speed tiers; "
+        f"symmetric={bilat_cnt}, asymmetric={asym_cnt} arm configurations; "
+        f"{active_hand_eps}/{len(unique_records)} episodes have active retargeted 5-finger joint trajectories). "
+        f"Critical Modality Gap: Only {raw_hand_eps}/{len(unique_records)} episodes ({raw_any_pct:.1f}% of frames) "
+        f"contain raw 21-point 3D hand landmark observations (`left_hand_3d`/`right_hand_3d`), because legacy Schema v1.0 "
+        f"bouts saved 3D body pose and retargeted 39-DoF joint targets without raw 21x3 hand coordinates."
+    )
+
+    if split_manifest.total_unique_clusters >= 10 and covered_cats >= 7 and raw_any_pct >= 60.0:
+        temp_verdict = (
+            "READY_FOR_TEMPORAL_IMITATION: Dataset has >=10 unique clusters, broad protocol diversity, "
+            "and sufficient raw 3D hand landmark coverage for temporal hand-context modeling."
+        )
+    elif split_manifest.total_unique_clusters >= 10 and covered_cats >= 7:
+        temp_verdict = (
+            "READY_FOR_UPPER_BODY_AND_JOINT_SPACE_TEMPORAL_EXPERIMENTS_ONLY (LIMITED_FOR_RAW_HAND_LANDMARK_BC): "
+            f"The dataset provides {split_manifest.total_unique_clusters} distinct, leakage-free episode clusters "
+            f"(train={len(split_manifest.train_episode_ids)}, val={len(split_manifest.val_episode_ids)}, test={len(split_manifest.test_episode_ids)}) "
+            f"spanning {covered_cats}/9 protocol categories and full 39-DoF joint trajectories, making it ready for "
+            f"multi-episode upper-body pose-to-joint generalization and joint-space temporal modeling. However, because "
+            f"raw 21-point 3D hand landmarks (`left_hand_3d`/`right_hand_3d`) are absent in {missing_raw_hand_pct:.1f}% of frames "
+            f"({len(unique_records) - raw_hand_eps}/{len(unique_records)} episodes originated from Schema v1.0 recordings), "
+            f"training a temporal raw-hand-landmark BC v2 policy still requires collecting additional fresh live-camera or video "
+            f"episodes with MediaPipe HandLandmarker active."
+        )
+    else:
+        temp_verdict = (
+            f"INSUFFICIENT_FOR_TEMPORAL_GENERALIZATION: Only {split_manifest.total_unique_clusters} unique clusters "
+            f"and {covered_cats}/9 protocol categories covered."
+        )
+
+    return WorkspaceAndHandDiversitySummary(
+        episodes_with_3d_pose_workspace=ws_eps,
+        left_wrist_span_xyz_m=lw_span,
+        right_wrist_span_xyz_m=rw_span,
+        combined_workspace_bounding_volume_m3=round(comb_vol, 5),
+        mean_episode_wrist_max_span_m=round(float(np.mean(ep_wrist_spans)) if ep_wrist_spans else 0.0, 4),
+        min_episode_wrist_max_span_m=round(float(np.min(ep_wrist_spans)) if ep_wrist_spans else 0.0, 4),
+        max_episode_wrist_max_span_m=round(float(np.max(ep_wrist_spans)) if ep_wrist_spans else 0.0, 4),
+        bilateral_symmetric_episodes_count=bilat_cnt,
+        asymmetric_bimanual_episodes_count=asym_cnt,
+        low_excursion_arm_episodes_count=low_arm_cnt,
+        mean_arm_rom_rad=round(float(np.mean(arm_roms)) if arm_roms else 0.0, 4),
+        max_arm_rom_rad=round(float(np.max(arm_max_roms)) if arm_max_roms else 0.0, 4),
+        mean_arm_asymmetry_index=round(float(np.mean(arm_asyms)) if arm_asyms else 0.0, 4),
+        episodes_with_active_retargeted_hand_joints=active_hand_eps,
+        episodes_with_raw_3d_hand_landmarks=raw_hand_eps,
+        raw_left_hand_3d_frame_availability_pct=round(100.0 * lh_raw_frames / tot_f_all, 2),
+        raw_right_hand_3d_frame_availability_pct=round(100.0 * rh_raw_frames / tot_f_all, 2),
+        raw_any_hand_3d_frame_availability_pct=round(raw_any_pct, 2),
+        missing_raw_hand_3d_frame_frequency_pct=round(missing_raw_hand_pct, 2),
+        mean_retargeted_hand_rom_rad=round(float(np.mean(hand_roms)) if hand_roms else 0.0, 4),
+        max_retargeted_hand_rom_rad=round(float(np.max(hand_max_roms)) if hand_max_roms else 0.0, 4),
+        total_hand_open_close_reversals=int(total_hand_revs),
+        slow_tier_episodes_count=slow_eps,
+        moderate_tier_episodes_count=mod_eps,
+        fast_tier_episodes_count=fast_eps,
+        slow_frame_fraction_pct=round(100.0 * slow_f / tot_f_spd, 2),
+        moderate_frame_fraction_pct=round(100.0 * mod_f / tot_f_spd, 2),
+        fast_frame_fraction_pct=round(100.0 * fast_f / tot_f_spd, 2),
+        quality_score_mean=round(float(np.mean(q_scores)), 2),
+        quality_score_median=round(float(q_pcts[1]), 2),
+        quality_score_min=round(float(np.min(q_scores)), 2),
+        quality_score_max=round(float(np.max(q_scores)), 2),
+        quality_score_p25=round(float(q_pcts[0]), 2),
+        quality_score_p75=round(float(q_pcts[2]), 2),
+        protocol_category_episode_counts=cat_counts,
+        per_episode_motion_characteristics=per_ep_chars,
+        temporal_imitation_readiness_verdict=temp_verdict,
+        quantity_vs_diversity_assessment=qty_vs_div,
+    )
+
+
 def _analyze_temporal_and_state_action_alignment(
     unique_records: list[EpisodeSummaryRecord],
     loaded_payloads: dict[str, dict[str, np.ndarray]],
@@ -1606,6 +1906,11 @@ def analyze_dataset_readiness(
         validation_reports,
     )
     split_man = generate_leakage_free_splits(records, dup_report, seed=seed)
+    ws_hand_div = _analyze_workspace_arm_hand_and_protocol_diversity(
+        unique_records,
+        loaded_payloads,
+        split_man,
+    )
     readiness_rep = _assess_dataset_readiness(
         inventory,
         sig_quality,
@@ -1627,6 +1932,7 @@ def analyze_dataset_readiness(
         duplicate_analysis=dup_report,
         split_manifest=split_man,
         readiness=readiness_rep,
+        workspace_and_hand_diversity=ws_hand_div,
     )
 
     if output_json is not None:
@@ -1802,8 +2108,66 @@ def format_readiness_report_markdown(report: CompleteDatasetAuditReport) -> str:
         lines.append(f"  - *Split Warning:* {w}")
 
     # Section 8: Recommended Next Steps
+    if report.workspace_and_hand_diversity is not None:
+        wh = report.workspace_and_hand_diversity
+        lines.append("")
+        lines.append("## 7. Extended Diversity Audit: 3D Workspace, Arm Configurations, 5-Finger Hands, Speed Tiers & Protocol Coverage")
+        lines.append("")
+        lines.append(
+            f"- **3D Metric Workspace Coverage (`human_pose_3d` wrists relative to shoulder midpoint, `{wh.episodes_with_3d_pose_workspace}` eps):** "
+            f"Left wrist span `[dx, dy, dz] = {wh.left_wrist_span_xyz_m} m`, "
+            f"Right wrist span `[dx, dy, dz] = {wh.right_wrist_span_xyz_m} m`, "
+            f"Combined bounding volume = `{wh.combined_workspace_bounding_volume_m3:.4f} m^3`, "
+            f"Per-episode max wrist excursion = `{wh.mean_episode_wrist_max_span_m:.3f} m` (`{wh.min_episode_wrist_max_span_m:.3f}..{wh.max_episode_wrist_max_span_m:.3f} m`)"
+        )
+        lines.append(
+            f"- **Arm Configuration Diversity:** Bilateral symmetric=`{wh.bilateral_symmetric_episodes_count}` eps, "
+            f"Asymmetric/dominant-arm=`{wh.asymmetric_bimanual_episodes_count}` eps, "
+            f"Low-excursion=`{wh.low_excursion_arm_episodes_count}` eps | "
+            f"Mean / Max Arm ROM = `{wh.mean_arm_rom_rad:.3f}` / `{wh.max_arm_rom_rad:.3f} rad` | "
+            f"Mean Asymmetry Index = `{wh.mean_arm_asymmetry_index:.3f}`"
+        )
+        lines.append(
+            f"- **5-Finger Hand Articulation vs. Raw 3D Hand Observation Availability:** "
+            f"Episodes with active retargeted 5-finger joints=`{wh.episodes_with_active_retargeted_hand_joints}/{inv.unique_episodes_count}` "
+            f"(Mean / Max Hand Joint ROM = `{wh.mean_retargeted_hand_rom_rad:.3f}` / `{wh.max_retargeted_hand_rom_rad:.3f} rad`, "
+            f"Open/Close Reversals = `{wh.total_hand_open_close_reversals}`) | "
+            f"Episodes with raw `21x3` 3D hand landmark tensors=`{wh.episodes_with_raw_3d_hand_landmarks}/{inv.unique_episodes_count}` "
+            f"(Raw L-Hand frames=`{wh.raw_left_hand_3d_frame_availability_pct:.1f}%`, "
+            f"R-Hand frames=`{wh.raw_right_hand_3d_frame_availability_pct:.1f}%`, "
+            f"Any-Hand frames=`{wh.raw_any_hand_3d_frame_availability_pct:.1f}%`, "
+            f"Missing raw 3D hand frame frequency=`{wh.missing_raw_hand_3d_frame_frequency_pct:.1f}%`)"
+        )
+        lines.append(
+            f"- **Motion Speed Distribution:** Slow (`<0.25 rad/s`)=`{wh.slow_tier_episodes_count}` eps (`{wh.slow_frame_fraction_pct:.1f}%` frames), "
+            f"Moderate (`0.25..0.35 rad/s`)=`{wh.moderate_tier_episodes_count}` eps (`{wh.moderate_frame_fraction_pct:.1f}%` frames), "
+            f"Fast (`>=0.35 rad/s` or `P95>=1.35`)=`{wh.fast_tier_episodes_count}` eps (`{wh.fast_frame_fraction_pct:.1f}%` frames)"
+        )
+        lines.append(
+            f"- **Quality Score Distribution (Unique Episodes):** Mean=`{wh.quality_score_mean:.2f}/100`, "
+            f"Median=`{wh.quality_score_median:.2f}/100` (`Min={wh.quality_score_min:.2f} .. Max={wh.quality_score_max:.2f}`, "
+            f"`IQR={wh.quality_score_p25:.2f}..{wh.quality_score_p75:.2f}`)"
+        )
+        lines.append("")
+        lines.append("### Demonstration Collection Protocol Category Coverage")
+        lines.append("")
+        lines.append("| Protocol Category ID | Title | Signal Criterion | Verified Episodes | Target Min | Status |")
+        lines.append("|---|---|---|---|---|---|")
+        for spec in COLLECTION_PROTOCOL_CATEGORIES:
+            cnt = wh.protocol_category_episode_counts.get(spec.category_id, 0)
+            st_cat = "COVERED" if cnt >= spec.target_min_episodes else ("PARTIAL" if cnt > 0 else "MISSING")
+            lines.append(
+                f"| `{spec.category_id}` | {spec.title} | {spec.signal_criterion_description} | "
+                f"`{cnt}` | `{spec.target_min_episodes}` | **{st_cat}** |"
+            )
+        lines.append("")
+        lines.append("### Data Quantity vs. Data Diversity & Temporal Imitation Readiness Assessment")
+        lines.append("")
+        lines.append(f"- **Quantity vs. Diversity Assessment:** {wh.quantity_vs_diversity_assessment}")
+        lines.append(f"- **Temporal Imitation Experiment Readiness:** {wh.temporal_imitation_readiness_verdict}")
+
     lines.append("")
-    lines.append("## 7. Recommended Next Steps")
+    lines.append("## 8. Recommended Next Steps")
     lines.append("")
     for idx, step in enumerate(rd.recommended_next_steps, start=1):
         lines.append(f"{idx}. {step}")

@@ -1970,6 +1970,219 @@ def test_policy_evaluation_robustness_and_comparative_benchmark(tmp_path: Path) 
     assert "## 5. Recommended Next Engineering Milestone" in md_text
 
 
+def test_multi_episode_collection_protocol_curation_and_diversity_analytics(tmp_path: Path) -> None:
+    """Phase 8 verification for Multi-Episode Demonstration Expansion & Dataset Diversity:
+    1. Metadata integrity (EpisodeMotionCharacteristics, CollectionChecklistRecord, EpisodeMetadata sidecars)
+    2. Collection workflow correctness (find_natural_pause_segment_boundaries, replay_and_curate_recorded_sessions_to_v2, reject/discard & HUD banner)
+    3. Dataset analysis reproducibility (WorkspaceAndHandDiversitySummary, 3D workspace, arm config, hand articulation vs raw 3D hand visibility, speed tiers, protocol coverage)
+    4. Split integrity & duplicate-group handling (deterministic 70/15/15 episode-level split, zero overlap, near-duplicate cluster grouping)
+    5. Report generation (JSON, Markdown with Section 7 Extended Diversity & Temporal Imitation Readiness, Split Manifest JSON, 6-panel PNG)
+    """
+    import json
+    from imitation.analytics import analyze_dataset_readiness, format_readiness_report_markdown
+    from imitation.dataset import (
+        COLLECTION_PROTOCOL_CATEGORIES,
+        DemonstrationDatasetManager,
+        DemonstrationQualityAssessor,
+        EpisodeValidator,
+        compute_episode_motion_characteristics,
+        evaluate_collection_checklist,
+        find_natural_pause_segment_boundaries,
+        replay_and_curate_recorded_sessions_to_v2,
+    )
+    from imitation.metrics import TrajectoryRecorder
+    from imitation.retargeting import UnitreeG1Retargeter
+    from imitation.sim import UnitreeG1Simulator
+
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=64, render_height=64)
+    ret = UnitreeG1Retargeter(sim.model)
+    joint_names = ret.joint_names
+    n_j = len(joint_names)
+    neutral_q = ret.neutral_controlled_q().copy()
+    lower = ret.lower_limits.copy()
+    upper = ret.upper_limits.copy()
+    sim.close()
+
+    # ------------------------------------------------------------------
+    # (1 & 2) Build a synthetic continuous 300-frame multi-bout recording + 1 short v2 episode with raw 3D hands
+    # ------------------------------------------------------------------
+    raw_dir = tmp_path / "raw_sessions"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # Session A: 300 frames (15.0s) continuous recording to test natural pause boundary segmentation into 3 bouts
+    n_long = 300
+    ts_long = np.arange(n_long, dtype=np.float64) / 20.0
+    p3d_long = np.zeros((n_long, 33, 3), dtype=np.float32)
+    p3d_long[:, 11] = [-0.18, 0.0, 0.0]
+    p3d_long[:, 12] = [0.18, 0.0, 0.0]
+    qt_long = np.tile(neutral_q[None, :], (n_long, 1)).astype(np.float32)
+    occ_long = np.zeros(n_long, dtype=bool)
+    occ_long[15:18] = True  # brief partial occlusion in bout 0
+
+    for i, t in enumerate(ts_long):
+        # Create 3 distinct bouts separated by pauses near frames 100 and 200
+        env = float(np.sin(np.pi * (i % 100) / 100.0)) ** 2
+        bout_id = i // 100
+        freq = 0.45 + 0.35 * bout_id
+        s = float(np.sin(2.0 * np.pi * freq * t + bout_id))
+        c = float(np.cos(2.0 * np.pi * freq * t - 0.5 * bout_id))
+        p3d_long[i, 15] = [-0.22 + 0.18 * env * s, 0.20 + 0.12 * env * c, -0.25 + 0.16 * env * s]
+        p3d_long[i, 16] = [0.22 - 0.16 * env * c, 0.20 - 0.12 * env * s, -0.25 - 0.15 * env * c]
+        qt_long[i, 3] = np.clip(neutral_q[3] + (0.45 + 0.15 * bout_id) * env * s, lower[3] + 0.02, upper[3] - 0.02)
+        qt_long[i, 6] = np.clip(neutral_q[6] + 0.42 * env * c, lower[6] + 0.02, upper[6] - 0.02)
+        qt_long[i, 21] = np.clip(
+            neutral_q[21] - (0.45 if bout_id != 1 else 0.08) * env * s,
+            lower[21] + 0.02,
+            upper[21] - 0.02,
+        )
+        # Active 5-finger joints
+        for hj in range(10, 21):
+            qt_long[i, hj] = np.clip(lower[hj] + 0.55 * (upper[hj] - lower[hj]) * (0.5 + 0.45 * env * s), lower[hj], upper[hj])
+        for hj in range(28, 39):
+            qt_long[i, hj] = np.clip(lower[hj] + 0.55 * (upper[hj] - lower[hj]) * (0.5 + 0.45 * env * c), lower[hj], upper[hj])
+
+    long_session_path = raw_dir / "long_session_v1.npz"
+    np.savez_compressed(
+        long_session_path,
+        joint_names=np.array(joint_names),
+        timestamps=ts_long,
+        human_pose_3d=p3d_long,
+        q_target=qt_long,
+        q_actual=qt_long,
+        ik_error_m=np.full(n_long, 0.012, dtype=np.float32),
+        occlusion_flag=occ_long,
+    )
+    orig_long_sha = long_session_path.read_bytes()
+
+    bounds = find_natural_pause_segment_boundaries(ts_long, qt_long, target_segments=3, min_frames_per_segment=80)
+    assert len(bounds) == 3
+    assert bounds[0][0] == 0 and bounds[-1][1] == n_long
+    assert bounds[0][1] == bounds[1][0] and bounds[1][1] == bounds[2][0]
+
+    # Session B: Short Schema v2.0 episode with raw 21-point 3D hand landmarks present
+    rec_v2 = TrajectoryRecorder(joint_names=joint_names, task_label="hand_articulation_v2")
+    rec_v2.episode_id = "ep_short_raw_hands"
+    for i in range(45):
+        t = i / 25.0
+        s = float(np.sin(2.0 * np.pi * 0.8 * t))
+        p3d = p3d_long[0].copy()
+        p3d[15] = [-0.25 + 0.22 * s, 0.22, -0.25 + 0.18 * s]
+        p3d[16] = [0.25 - 0.22 * s, 0.22, -0.25 - 0.18 * s]
+        lh = np.full((21, 3), 0.04 * s, dtype=np.float32)
+        rh = np.full((21, 3), -0.04 * s, dtype=np.float32)
+        q_f = neutral_q.copy()
+        q_f[3] = np.clip(neutral_q[3] + 0.50 * s, lower[3], upper[3])
+        q_f[13] = np.clip(lower[13] + 0.7 * (upper[13] - lower[13]) * (0.5 + 0.5 * s), lower[13], upper[13])
+        q_f[31] = np.clip(lower[31] + 0.7 * (upper[31] - lower[31]) * (0.5 - 0.5 * s), lower[31], upper[31])
+        rec_v2.append(
+            timestamp=t,
+            control_timestamp=t + 0.001,
+            frame_index=i,
+            pose_3d=p3d,
+            pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+            left_hand_pts=lh,
+            right_hand_pts=rh,
+            pose_conf=np.full(33, 0.96, dtype=np.float32),
+            pose_vis=np.full(33, 0.96, dtype=np.float32),
+            left_hand_score=0.94,
+            right_hand_score=0.94,
+            q_target=q_f,
+            q_filtered=q_f,
+            v_ref=np.zeros(n_j),
+            a_ref=np.zeros(n_j),
+            j_ref=np.zeros(n_j),
+            q_ctrl_cmd=q_f,
+            applied_torques_nm=np.zeros(n_j),
+            q_actual=q_f,
+            q_dot_actual=np.zeros(n_j),
+            ik_error_m=0.005,
+            occlusion_flag=False,
+        )
+    rec_v2.stop()
+    short_v2_path = raw_dir / "ep_short_raw_hands.npz"
+    rec_v2.save(short_v2_path)
+
+    # Curate both sessions into managed dataset + curated export
+    ds_out = tmp_path / "managed_ds"
+    exp_out = tmp_path / "curated_ds"
+    cur_res = replay_and_curate_recorded_sessions_to_v2(
+        [short_v2_path, long_session_path],
+        dataset_dir=ds_out,
+        export_dir=exp_out,
+        scene_xml_path=DEFAULT_SCENE_XML,
+        max_segment_duration_s=10.0,
+        target_segments_for_long_session=3,
+    )
+    # Original long_session_v1.npz must be 100% untouched
+    assert long_session_path.read_bytes() == orig_long_sha
+    assert cur_res["registered_count"] == 4
+    assert (ds_out / "manifest.json").exists()
+    assert (exp_out / "export_manifest.json").exists()
+
+    # Verify sidecar metadata contains motion_characteristics and collection_checklist
+    manifest_data = json.loads((ds_out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest_data["total_episodes"] == 4
+    for ep_entry in manifest_data["episodes"]:
+        assert "motion_characteristics" in ep_entry
+        assert "collection_checklist" in ep_entry
+        assert ep_entry["collection_checklist"]["schema_v2_compliant"] is True
+        assert ep_entry["collection_checklist"]["validation_passed"] is True
+
+    # ------------------------------------------------------------------
+    # (3, 4, 5) Dataset diversity analysis, reproducibility, split integrity & report generation
+    # ------------------------------------------------------------------
+    r_json = tmp_path / "readiness.json"
+    r_md = tmp_path / "readiness.md"
+    r_split = tmp_path / "split.json"
+    r_plot = tmp_path / "readiness.png"
+
+    rep_a = analyze_dataset_readiness(
+        exp_out,
+        joint_names=joint_names,
+        lower_limits=lower,
+        upper_limits=upper,
+        seed=42,
+        output_json=r_json,
+        output_md=r_md,
+        output_split_json=r_split,
+        output_plot_png=r_plot,
+    )
+    rep_b = analyze_dataset_readiness(
+        exp_out,
+        joint_names=joint_names,
+        lower_limits=lower,
+        upper_limits=upper,
+        seed=42,
+    )
+
+    # Reproducibility check
+    assert rep_a.split_manifest.train_episode_ids == rep_b.split_manifest.train_episode_ids
+    assert rep_a.split_manifest.val_episode_ids == rep_b.split_manifest.val_episode_ids
+    assert rep_a.split_manifest.test_episode_ids == rep_b.split_manifest.test_episode_ids
+    assert rep_a.workspace_and_hand_diversity is not None
+    wh = rep_a.workspace_and_hand_diversity
+    assert wh.episodes_with_3d_pose_workspace == 4
+    assert wh.episodes_with_active_retargeted_hand_joints >= 3
+    # Distinguishes episodes with raw 21x3 3D hand landmarks (1) from legacy bouts without raw 3D hand tensors (3)
+    assert wh.episodes_with_raw_3d_hand_landmarks == 1
+    assert len(wh.protocol_category_episode_counts) == len(COLLECTION_PROTOCOL_CATEGORIES)
+
+    # Split integrity check (4 unique episodes -> 2 train, 1 val, 1 test, 0 overlap)
+    sp = rep_a.split_manifest
+    assert sp.split_feasible is True
+    assert sp.leakage_free_verified is True
+    assert len(set(sp.train_episode_ids) & set(sp.val_episode_ids)) == 0
+    assert len(set(sp.train_episode_ids) & set(sp.test_episode_ids)) == 0
+    assert len(set(sp.val_episode_ids) & set(sp.test_episode_ids)) == 0
+
+    assert r_json.exists() and r_md.exists() and r_split.exists() and r_plot.exists()
+    md_out = format_readiness_report_markdown(rep_a)
+    assert "## 7. Extended Diversity Audit" in md_out
+    assert "Demonstration Collection Protocol Category Coverage" in md_out
+    assert "Data Quantity vs. Data Diversity & Temporal Imitation Readiness Assessment" in md_out
+
+
+
 
 
 

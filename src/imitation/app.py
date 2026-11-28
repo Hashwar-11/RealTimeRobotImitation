@@ -19,7 +19,14 @@ import numpy as np
 from imitation.analytics import analyze_dataset_readiness, format_readiness_report_markdown
 from imitation.benchmark import format_benchmark_report_text, run_motion_reliability_benchmark
 from imitation.controller import JointPDController
-from imitation.dataset import DemonstrationDatasetManager, DemonstrationQualityAssessor, EpisodeValidator
+from imitation.dataset import (
+    DemonstrationDatasetManager,
+    DemonstrationQualityAssessor,
+    EpisodeValidator,
+    compute_episode_motion_characteristics,
+    evaluate_collection_checklist,
+    replay_and_curate_recorded_sessions_to_v2,
+)
 from imitation.filters import JointSafetyFilter
 from imitation.imitation_learning import (
     BCTrainingConfig,
@@ -277,6 +284,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicitly authorize replacing an existing `--export-dataset` directory.",
     )
     parser.add_argument(
+        "--curate-sessions",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Segment and replay recorded human demonstration `.npz` session(s) into a validated Schema v2.0 multi-episode dataset.",
+    )
+    parser.add_argument(
         "--analyze-dataset",
         type=Path,
         default=None,
@@ -394,7 +408,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Review   : {qual_rep.review_reasons}")
         return 0 if val_rep.is_valid else 1
 
-    if args.export_dataset is not None and args.video is None and args.replay_episode is None:
+    if args.curate_sessions is not None:
+        ds_root = args.dataset_dir or (PROJECT_ROOT / "outputs" / "demo_dataset")
+        exp_root = args.export_dataset or (PROJECT_ROOT / "outputs" / "demo_dataset_curated")
+        res = replay_and_curate_recorded_sessions_to_v2(
+            args.curate_sessions,
+            dataset_dir=ds_root,
+            export_dir=exp_root,
+            scene_xml_path=args.scene_xml,
+        )
+        print(
+            f"[Curated Multi-Episode Dataset] registered={res['registered_count']} | "
+            f"dataset_dir={ds_root} | export_dir={exp_root}"
+        )
+        if args.analyze_dataset is None:
+            return 0
+
+    if args.export_dataset is not None and args.video is None and args.replay_episode is None and args.curate_sessions is None:
         ds_root = args.dataset_dir or (PROJECT_ROOT / "outputs" / "dataset")
         mgr = DemonstrationDatasetManager(ds_root)
         exp_manifest = mgr.export_accepted_dataset(
@@ -575,6 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     t_start = time.perf_counter()
     prev_timestamp = -1e-3
     cached_stereo_ego: tuple[np.ndarray, np.ndarray] | None = None
+    recording_feedback_banner: str | None = None
 
     try:
         while True:
@@ -818,6 +849,16 @@ def main(argv: list[str] | None = None) -> int:
                     tracking_valid=obs.tracking_valid,
                 )
 
+            if is_recording and recorder is not None:
+                n_rec = len(recorder.timestamps)
+                dur_rec = (recorder.timestamps[-1] - recorder.timestamps[0]) if n_rec >= 2 else 0.0
+                recording_feedback_banner = (
+                    f"[REC: {recorder.status.upper()}] Frames:{n_rec} ({dur_rec:.1f}s) | "
+                    f"PoseConf:{mean_conf * 100.0:.0f}% | "
+                    f"Hands: L={'OK' if obs.left_hand is not None else 'MISS'} R={'OK' if obs.right_hand is not None else 'MISS'} | "
+                    f"TS:MONOTONIC | [r]Stop&Validate [p]Pause [x]Reject&Retry"
+                )
+
             human_vis = draw_skeleton_overlay(frame_bgr, obs)
             composed = compose_side_by_side(
                 human_vis,
@@ -827,6 +868,7 @@ def main(argv: list[str] | None = None) -> int:
                 mirror_robot=retargeter.mirror_robot,
                 recording=is_recording,
                 stereo_ego_bgr=cached_stereo_ego if show_ego_pip else None,
+                recording_feedback_banner=recording_feedback_banner,
             )
 
             if args.output_video is not None:
@@ -856,17 +898,33 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         recorder.start(task_label=args.task_label)
                         is_recording = True
+                        recording_feedback_banner = f"[REC STARTED] Task={args.task_label} | Press [r] to stop & validate or [x] to discard."
                     else:
                         is_recording = False
                         if recorder is not None and len(recorder.timestamps) > 0:
                             recorder.stop()
                             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                             out_path = args.save_trajectory or (PROJECT_ROOT / "outputs" / f"trajectory_{stamp}.npz")
-                            saved = recorder.save(out_path)
-                            print(f"[Saved trajectory] {saved} ({len(recorder.timestamps)} frames)")
+                            saved = recorder.save(out_path, allow_overwrite=True)
+                            v_rep = EpisodeValidator(expected_joint_names=retargeter.joint_names).validate(saved)
+                            q_rep = DemonstrationQualityAssessor().assess(saved, validation_report=v_rep)
+                            d_saved = dict(np.load(saved, allow_pickle=False))
+                            m_chars = compute_episode_motion_characteristics(d_saved)
+                            c_list = evaluate_collection_checklist(d_saved, v_rep, q_rep, motion_chars=m_chars)
+                            recording_feedback_banner = (
+                                f"[EPISODE PREVIEW: {q_rep.classification.upper()} ({q_rep.overall_score:.1f}/100)] "
+                                f"{v_rep.num_frames}f ({v_rep.duration_s:.1f}s) | Spd:{m_chars.measured_speed_tier} | "
+                                f"Cats:{len(c_list.verified_categories)} | Rec:{c_list.operator_recommendation.upper()}"
+                            )
+                            print(f"[Saved trajectory] {saved} ({len(recorder.timestamps)} frames) | {recording_feedback_banner}")
+                            if args.dataset_dir is not None:
+                                ds_mgr = DemonstrationDatasetManager(args.dataset_dir, expected_joint_names=retargeter.joint_names)
+                                ep_m = ds_mgr.register_episode(saved, allow_overwrite=True)
+                                print(f"[Registered in Dataset] {ep_m.episode_id} -> {args.dataset_dir}")
                 elif key == ord("p") and recorder is not None:
                     if recorder.status == "recording":
                         recorder.pause()
+                        recording_feedback_banner = "[RECORDING PAUSED] Press [p] to resume or [x] to discard."
                         print("[Recording Paused]")
                     elif recorder.status == "paused":
                         recorder.resume()
@@ -874,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
                 elif key == ord("x") and recorder is not None:
                     recorder.discard()
                     is_recording = False
+                    recording_feedback_banner = "[RECORDING DISCARDED - RETRY] Press [r] to start a new demonstration."
                     print("[Recording Discarded]")
 
             frame_idx += 1

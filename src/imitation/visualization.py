@@ -103,6 +103,7 @@ def compose_side_by_side(
     recording: bool = False,
     stereo_ego_bgr: tuple[np.ndarray, np.ndarray] | None = None,
     autonomous_mode: bool = False,
+    recording_feedback_banner: str | None = None,
 ) -> np.ndarray:
     """Builds the side-by-side frame (human left, Revo humanoid right) with binocular ego PIP and telemetry HUD."""
     target_h = robot_bgr.shape[0]
@@ -161,15 +162,22 @@ def compose_side_by_side(
 
     hands_status = (
         f"Hands: L={'ON' if metrics.left_hand_detected else '--'} "
-        f"R={'ON' if metrics.right_hand_detected else '--'}"
+        f"R={'ON' if metrics.right_hand_detected else '--'} "
+        f"PoseConf:{metrics.mean_landmark_confidence * 100.0:3.0f}%"
     )
     rec_tag = "  |  [REC]" if recording else ""
     line2 = (
         f"Revo 51-DoF Whole-Body + 5-Finger  |  Mode: {mode_str}  |  "
         f"Cam: {camera_preset}  |  {hands_status}  |  "
-        f"Keys: [c]am [m]irror [e]go-PIP [r]ec [q]uit{rec_tag}"
+        f"Keys: [c]am [m]irror [e]go [r]ec/stop [p]ause [x]reject/retry [q]uit{rec_tag}"
     )
-    cv2.putText(hud, line2, (14, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (210, 215, 225), 1, cv2.LINE_AA)
+    cv2.putText(hud, line2, (14, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (210, 215, 225), 1, cv2.LINE_AA)
+
+    if recording_feedback_banner:
+        is_warn = ("REJECT" in recording_feedback_banner) or ("REVIEW" in recording_feedback_banner) or ("DISCARD" in recording_feedback_banner)
+        b_col = (25, 110, 215) if is_warn else (35, 135, 65)
+        cv2.rectangle(body, (10, 38), (total_w - 10, 66), b_col, -1)
+        cv2.putText(body, recording_feedback_banner, (18, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 1, cv2.LINE_AA)
 
     # Panel labels
     cv2.putText(body, "HUMAN (Live Camera + MediaPipe)", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (240, 245, 255), 2, cv2.LINE_AA)
