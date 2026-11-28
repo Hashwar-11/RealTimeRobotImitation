@@ -1711,6 +1711,266 @@ def test_behavior_cloning_v1_pipeline_splits_norm_reproducibility_and_mujoco_rol
     assert out_pol.with_suffix(".history.json").exists()
 
 
+def test_policy_evaluation_robustness_and_comparative_benchmark(tmp_path: Path) -> None:
+    """Phase 11 verification for Policy Evaluation, Robustness Testing & Comparative Benchmark:
+    1. Metric calculations (Upstream vs. Ref, Sim vs. Ref, group-wise fidelity, motion quality, active tracking gain, runtime latency)
+    2. Evaluation reproducibility (two runs with identical seed produce bit-identical fidelity, quality, and safety metrics)
+    3. Scenario & benchmark configuration (PolicyEvalBenchmarkConfig, custom PerturbationSpec suite)
+    4. Perturbation generation (noise, missing hands, partial occlusion, blackout, delayed obs, dt jitter, sudden jump, speed/amplitude scaling, NaN/Inf fault without mutating input arrays)
+    5. Safety-event recording & recovery classification (recovered, protective_hold_or_relax, NaN fault interception with 0 unhandled failures and 0 physical limit violations)
+    6. Result serialization, 3-system comparison logic, failure mode identification, and report/dashboard generation
+    """
+    import json
+    from imitation.imitation_learning import BCTrainingConfig, run_bc_v1_experiment
+    from imitation.metrics import TrajectoryRecorder
+    from imitation.perception import HandObservation, PerceptionResult
+    from imitation.policy_benchmark import (
+        PerturbationSpec,
+        PolicyEvalBenchmarkConfig,
+        apply_controlled_perturbation,
+        build_default_perturbation_suite,
+        format_policy_benchmark_report_markdown,
+        run_policy_comparative_benchmark,
+    )
+    from imitation.retargeting import UnitreeG1Retargeter
+    from imitation.sim import UnitreeG1Simulator
+
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=64, render_height=64)
+    ret = UnitreeG1Retargeter(sim.model)
+    joint_names = ret.joint_names
+    n_j = len(joint_names)
+    neutral_q = ret.neutral_controlled_q().copy()
+    sim.close()
+
+    # ------------------------------------------------------------------
+    # Build 3 synthetic Schema v2.0 episodes and pre-train a checkpoint
+    # ------------------------------------------------------------------
+    ds_dir = tmp_path / "bench_ds"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    n_frames = 40
+
+    base_pose = np.zeros((33, 3), dtype=np.float32)
+    base_pose[11] = [-0.18, 0.0, 0.0]
+    base_pose[12] = [0.18, 0.0, 0.0]
+    base_pose[23] = [-0.12, 0.45, 0.0]
+    base_pose[24] = [0.12, 0.45, 0.0]
+
+    for ep_idx in range(3):
+        ret_ep = UnitreeG1Retargeter(sim.model)
+        rec = TrajectoryRecorder(joint_names=joint_names, task_label=f"bench_wave_{ep_idx}")
+        rec.episode_id = f"ep_bench_{ep_idx:02d}"
+        for i in range(n_frames):
+            t = i / 30.0
+            phase = 2.0 * np.pi * (0.55 * t) + 0.25 * ep_idx
+            s1 = float(np.sin(phase))
+            c1 = float(np.cos(phase))
+
+            p3d = base_pose.copy()
+            p3d[13] = [-0.22 + 0.08 * s1, 0.22 - 0.06 * c1, -0.14 + 0.05 * s1]
+            p3d[15] = [-0.25 + 0.14 * s1, 0.15 - 0.12 * c1, -0.28 + 0.09 * s1]
+            p3d[14] = [0.22 - 0.08 * c1, 0.22 - 0.06 * s1, -0.14 - 0.05 * c1]
+            p3d[16] = [0.25 - 0.14 * c1, 0.15 - 0.12 * s1, -0.28 - 0.09 * c1]
+
+            lh = np.zeros((21, 3), dtype=np.float32)
+            rh = np.zeros((21, 3), dtype=np.float32)
+            curl = 0.5 * (1.0 + s1)
+            for tip_idx in (4, 8, 12, 16, 20):
+                lh[tip_idx] = [0.02, 0.05 + 0.08 * (1.0 - curl), -0.02]
+                rh[tip_idx] = [0.02, 0.05 + 0.08 * curl, -0.02]
+
+            obs_synth = PerceptionResult(
+                pose_detected=True,
+                pose_2d=None,
+                pose_3d=p3d,
+                pose_visibility=np.full(33, 0.95, dtype=np.float32),
+                pose_confidence=np.full(33, 0.95, dtype=np.float32),
+                left_hand=HandObservation("left", np.zeros((21, 3)), lh, 0.92, timestamp=t),
+                right_hand=HandObservation("right", np.zeros((21, 3)), rh, 0.92, timestamp=t),
+                occlusion_warning=False,
+                timestamp=t,
+                tracking_valid=True,
+            )
+            q_ref = ret_ep.retarget(obs_synth).q_controlled.copy()
+
+            rec.append(
+                timestamp=t,
+                control_timestamp=t,
+                frame_index=i,
+                pose_3d=p3d,
+                pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+                left_hand_pts=lh,
+                right_hand_pts=rh,
+                pose_conf=np.full(33, 0.95, dtype=np.float32),
+                pose_vis=np.full(33, 0.95, dtype=np.float32),
+                left_hand_score=0.92,
+                right_hand_score=0.92,
+                q_target=q_ref,
+                q_filtered=q_ref,
+                v_ref=np.zeros(n_j),
+                a_ref=np.zeros(n_j),
+                j_ref=np.zeros(n_j),
+                q_ctrl_cmd=q_ref,
+                applied_torques_nm=np.zeros(n_j),
+                q_actual=q_ref,
+                q_dot_actual=np.zeros(n_j),
+                ik_error_m=0.004,
+                occlusion_flag=False,
+            )
+        rec.stop()
+        rec.save(ds_dir / f"ep_bench_{ep_idx:02d}.npz")
+
+    ckpt_path = tmp_path / "pretrained_bc.npz"
+    run_bc_v1_experiment(
+        ds_dir,
+        scene_xml_path=DEFAULT_SCENE_XML,
+        config=BCTrainingConfig(hidden_dims=(64, 32), max_epochs=50, seed=77),
+        policy_out_path=ckpt_path,
+    )
+    assert ckpt_path.exists()
+
+    # ------------------------------------------------------------------
+    # (4) Perturbation generation verification & immutability check
+    # ------------------------------------------------------------------
+    raw_ep = dict(np.load(ds_dir / "ep_bench_00.npz", allow_pickle=False))
+    orig_p3d = raw_ep["human_pose_3d"].copy()
+    orig_pconf = raw_ep["pose_confidence"].copy()
+    orig_lh = raw_ep["left_hand_3d"].copy()
+    orig_rh = raw_ep["right_hand_3d"].copy()
+    orig_hsc = raw_ep["hand_scores"].copy()
+    orig_ts = raw_ep["timestamps"].copy()
+
+    default_suite = build_default_perturbation_suite()
+    assert len(default_suite) == 12
+    assert default_suite[0].name == "00_nominal_baseline"
+    assert default_suite[0].is_nominal is True
+
+    for spec in default_suite:
+        p3d_p, pconf_p, lh_p, rh_p, hsc_p, occ_p, ts_p, f_start, f_end = apply_controlled_perturbation(
+            raw_ep["human_pose_3d"],
+            raw_ep["pose_confidence"],
+            raw_ep["left_hand_3d"],
+            raw_ep["right_hand_3d"],
+            raw_ep["hand_scores"],
+            raw_ep["timestamps"],
+            spec,
+            seed=42,
+        )
+        # Ensure original arrays were never mutated
+        assert np.array_equal(raw_ep["human_pose_3d"], orig_p3d)
+        assert np.array_equal(raw_ep["pose_confidence"], orig_pconf)
+        assert np.array_equal(raw_ep["left_hand_3d"], orig_lh)
+        assert np.array_equal(raw_ep["right_hand_3d"], orig_rh)
+        assert np.array_equal(raw_ep["hand_scores"], orig_hsc)
+        assert np.array_equal(raw_ep["timestamps"], orig_ts)
+        assert occ_p.shape == (n_frames,)
+        if spec.is_nominal:
+            assert f_end == 0
+            assert not np.any(occ_p)
+        else:
+            assert f_end > f_start
+        if spec.category == "numerical_fault":
+            assert not np.all(np.isfinite(p3d_p))
+        if spec.category == "missing_hands":
+            assert np.all(hsc_p[f_start:f_end] == 0.0)
+
+    # ------------------------------------------------------------------
+    # (1, 2, 3, 5, 6) Comparative Benchmark Execution, Reproducibility & Serialization
+    # ------------------------------------------------------------------
+    test_scenarios = [
+        default_suite[0],   # 00_nominal_baseline
+        default_suite[1],   # 01_obs_noise_mild_1cm
+        default_suite[5],   # 05_full_perception_blackout
+        default_suite[8],   # 08_sudden_target_jump_glitch
+        default_suite[11],  # 11_numerical_nan_inf_fault
+    ]
+    bench_cfg = PolicyEvalBenchmarkConfig(seed=42)
+
+    out_json = tmp_path / "comp_bench.json"
+    out_md = tmp_path / "comp_bench.md"
+    out_plot = tmp_path / "comp_bench.png"
+
+    rep_1 = run_policy_comparative_benchmark(
+        ds_dir / "ep_bench_00.npz",
+        bc_checkpoint_path=ckpt_path,
+        scene_xml_path=DEFAULT_SCENE_XML,
+        config=bench_cfg,
+        perturbation_suite=test_scenarios,
+        output_json=out_json,
+        output_md=out_md,
+        output_plot_png=out_plot,
+    )
+    rep_2 = run_policy_comparative_benchmark(
+        ds_dir / "ep_bench_00.npz",
+        bc_checkpoint_path=ckpt_path,
+        scene_xml_path=DEFAULT_SCENE_XML,
+        config=bench_cfg,
+        perturbation_suite=test_scenarios,
+    )
+
+    # Verify all 3 systems evaluated
+    expected_systems = ["demo_reference_baseline", "non_learning_ik_controller", "bc_v1_learned_policy"]
+    assert list(rep_1.config.evaluate_systems) == expected_systems
+    assert len(rep_1.nominal_results) == 3
+
+    by_sys_scen = {(r.system_name, r.scenario_name): r for r in rep_1.perturbation_results}
+
+    for sys_id in expected_systems:
+        nom_1 = rep_1.nominal_results[sys_id]
+        nom_2 = rep_2.nominal_results[sys_id]
+        # (2) Exact evaluation reproducibility across runs
+        assert abs(nom_1.fidelity.sim_vs_ref_rmse_rad - nom_2.fidelity.sim_vs_ref_rmse_rad) < 1e-12
+        assert abs(nom_1.fidelity.upstream_vs_ref_rmse_rad - nom_2.fidelity.upstream_vs_ref_rmse_rad) < 1e-12
+        assert abs(nom_1.quality.velocity_normalized_jerk_rad_s3 - nom_2.quality.velocity_normalized_jerk_rad_s3) < 1e-12
+        assert (
+            nom_1.safety_and_recovery.safety_supervisor_interventions
+            == nom_2.safety_and_recovery.safety_supervisor_interventions
+        )
+
+        # (1) Fidelity & Quality metric sanity checks
+        assert nom_1.total_frames == n_frames
+        assert len(nom_1.fidelity.per_joint_sim_rmse_rad) == n_j
+        assert nom_1.fidelity.arm_sim_rmse_rad >= 0.0
+        assert nom_1.fidelity.hand_sim_rmse_rad >= 0.0
+        assert nom_1.quality.active_motion_tracking_gain > 0.25
+        assert nom_1.runtime.total_step_p95_ms > 0.0
+
+        # (5) Safety verification across all scenarios: 0 limit violations, 0 unhandled failures
+        for scen_spec in test_scenarios:
+            res = by_sys_scen[(sys_id, scen_spec.name)]
+            assert res.safety_and_recovery.position_limit_violations == 0
+            assert res.safety_and_recovery.velocity_limit_violations == 0
+            assert res.safety_and_recovery.acceleration_limit_violations == 0
+            assert res.safety_and_recovery.unhandled_numerical_failures == 0
+            assert res.safety_and_recovery.unsafe_state_transitions == 0
+
+        # Verify blackout enters protective hold/relax or recovers cleanly
+        blackout_res = by_sys_scen[(sys_id, "05_full_perception_blackout")]
+        assert blackout_res.safety_and_recovery.recovery_outcome in ("recovered", "protective_hold_or_relax")
+
+    # Verify NaN/Inf fault is intercepted without crashing on perception-driven systems
+    for sys_id in ("non_learning_ik_controller", "bc_v1_learned_policy"):
+        nan_res = by_sys_scen[(sys_id, "11_numerical_nan_inf_fault")]
+        assert nan_res.safety_and_recovery.invalid_or_nan_upstream_outputs > 0
+        assert nan_res.safety_and_recovery.unhandled_numerical_failures == 0
+
+    # Demo reference baseline must have zero upstream error on nominal
+    assert rep_1.nominal_results["demo_reference_baseline"].fidelity.upstream_vs_ref_rmse_rad == 0.0
+
+    # (6) Verify top 3 failure modes, next milestone, JSON serialization, Markdown report & PNG plot
+    assert len(rep_1.top_failure_modes) == 3
+    assert [fm.rank for fm in rep_1.top_failure_modes] == [1, 2, 3]
+    assert len(rep_1.next_engineering_milestone) > 20
+    assert out_json.exists() and out_md.exists() and out_plot.exists()
+
+    loaded_json = json.loads(out_json.read_text(encoding="utf-8"))
+    assert list(loaded_json["config"]["evaluate_systems"]) == expected_systems
+    assert len(loaded_json["top_failure_modes"]) == 3
+    md_text = format_policy_benchmark_report_markdown(rep_1)
+    assert "## 4. Top Three Failure Modes Identified" in md_text
+    assert "## 5. Recommended Next Engineering Milestone" in md_text
+
+
+
 
 
 

@@ -30,6 +30,11 @@ from imitation.imitation_learning import (
 )
 from imitation.metrics import MetricsTracker, TrajectoryRecorder, save_trajectory_comparison_plot
 from imitation.perception import HandObservation, PerceptionResult, PoseHandTracker
+from imitation.policy_benchmark import (
+    PolicyEvalBenchmarkConfig,
+    format_policy_benchmark_report_markdown,
+    run_policy_comparative_benchmark,
+)
 from imitation.retargeting import UnitreeG1Retargeter
 from imitation.sim import CAMERA_PRESETS, UnitreeG1Simulator
 from imitation.trajectory import AdaptiveTrajectoryGenerator
@@ -302,6 +307,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to save the 6-panel Dataset Readiness & Demonstration Analytics PNG dashboard.",
     )
     parser.add_argument(
+        "--evaluate-policy",
+        type=Path,
+        default=None,
+        help="Run the 3-system Policy Evaluation, Robustness Testing & Comparative Benchmark on a pre-trained BC policy `.npz` checkpoint.",
+    )
+    parser.add_argument(
+        "--eval-dataset",
+        type=Path,
+        default=None,
+        help="Dataset directory or `.npz` episode(s) to evaluate `--evaluate-policy` on (default: outputs/demo_dataset_curated).",
+    )
+    parser.add_argument(
+        "--eval-report-json",
+        type=Path,
+        default=None,
+        help="Optional path to export Policy Comparative Benchmark report as JSON.",
+    )
+    parser.add_argument(
+        "--eval-report-md",
+        type=Path,
+        default=None,
+        help="Optional path to export Policy Comparative Benchmark report as Markdown.",
+    )
+    parser.add_argument(
+        "--eval-plot",
+        type=Path,
+        default=None,
+        help="Optional path to save the 6-panel Policy Comparative Benchmark PNG dashboard.",
+    )
+    parser.add_argument(
         "--ego-pip",
         action="store_true",
         help="Show the binocular egocentric head-camera Picture-in-Picture overlay (or press 'e' live).",
@@ -438,6 +473,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.video is None and args.replay_episode is None:
             sim.close()
             return 0
+
+    if args.evaluate_policy is not None:
+        eval_ds = args.eval_dataset or (PROJECT_ROOT / "outputs" / "demo_dataset_curated")
+        out_eval_json = args.eval_report_json or (PROJECT_ROOT / "outputs" / "policy_comparative_benchmark.json")
+        out_eval_md = args.eval_report_md or (PROJECT_ROOT / "outputs" / "policy_comparative_benchmark.md")
+        out_eval_plot = args.eval_plot or (PROJECT_ROOT / "outputs" / "policy_comparative_dashboard.png")
+        eval_cfg = PolicyEvalBenchmarkConfig(seed=42)
+        eval_rep = run_policy_comparative_benchmark(
+            eval_ds,
+            bc_checkpoint_path=args.evaluate_policy,
+            scene_xml_path=args.scene_xml,
+            config=eval_cfg,
+            output_json=out_eval_json,
+            output_md=out_eval_md,
+            output_plot_png=out_eval_plot,
+        )
+        print(format_policy_benchmark_report_markdown(eval_rep))
+        print(f"[Saved Policy Benchmark JSON]     {out_eval_json}")
+        print(f"[Saved Policy Benchmark Markdown] {out_eval_md}")
+        print(f"[Saved Policy Benchmark Plot PNG] {out_eval_plot}")
+        sim.close()
+        return 0
 
     active_bc: BehavioralCloningPolicy | None = None
     if args.bc_policy is not None and args.bc_policy.exists():
