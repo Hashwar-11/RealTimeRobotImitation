@@ -44,6 +44,12 @@ from imitation.policy_benchmark import (
 )
 from imitation.retargeting import UnitreeG1Retargeter
 from imitation.sim import CAMERA_PRESETS, UnitreeG1Simulator
+from imitation.temporal_bc import (
+    BCv2TrainingConfig,
+    TemporalConvNetBCPolicy,
+    format_temporal_bc_v2_report_markdown,
+    run_temporal_bc_v2_experiment,
+)
 from imitation.trajectory import AdaptiveTrajectoryGenerator
 from imitation.visualization import compose_side_by_side, draw_skeleton_overlay
 
@@ -230,6 +236,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=120,
         help="Maximum training epochs for Behavior Cloning v1 (default: 120).",
+    )
+    parser.add_argument(
+        "--train-bc-v2",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Train and evaluate Temporal Behavior Cloning v2 (Causal TCN) vs BC v1 on multi-episode dataset(s).",
+    )
+    parser.add_argument(
+        "--bc-v2-policy",
+        type=Path,
+        default=None,
+        help="Path to save/load TemporalConvNetBCPolicy `.npz` checkpoint.",
+    )
+    parser.add_argument(
+        "--bc-v2-window",
+        type=int,
+        default=4,
+        help="Causal temporal window size K for Temporal BC v2 (default: 4).",
+    )
+    parser.add_argument(
+        "--bc-v2-noise-std",
+        type=float,
+        default=0.015,
+        help="3D landmark Gaussian noise augmentation std in meters for Temporal BC v2 (default: 0.015).",
+    )
+    parser.add_argument(
+        "--bc-v2-report-json",
+        type=Path,
+        default=None,
+        help="Optional path to export Temporal BC v2 comparative report as JSON.",
+    )
+    parser.add_argument(
+        "--bc-v2-report-md",
+        type=Path,
+        default=None,
+        help="Optional path to export Temporal BC v2 comparative report as Markdown.",
+    )
+    parser.add_argument(
+        "--bc-v2-plot",
+        type=Path,
+        default=None,
+        help="Optional path to save the 6-panel Temporal BC v2 vs BC v1 evaluation PNG dashboard.",
     )
     parser.add_argument(
         "--run-benchmark",
@@ -500,6 +549,46 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[Saved BC v1 Report JSON]   {out_bc_json}")
         print(f"[Saved BC v1 Report MD]     {out_bc_md}")
         print(f"[Saved BC v1 Eval Plot PNG] {out_bc_plot}")
+        if args.video is None and args.replay_episode is None:
+            sim.close()
+            return 0
+
+    if args.train_bc_v2:
+        out_v1_multi = PROJECT_ROOT / "outputs" / "bc_v1_multiep_policy.npz"
+        out_v2 = args.bc_v2_policy or (PROJECT_ROOT / "outputs" / "bc_v2_temporal_policy.npz")
+        out_v2_json = args.bc_v2_report_json or (PROJECT_ROOT / "outputs" / "bc_v2_comparative_report.json")
+        out_v2_md = args.bc_v2_report_md or (PROJECT_ROOT / "outputs" / "bc_v2_comparative_report.md")
+        out_v2_plot = args.bc_v2_plot or (PROJECT_ROOT / "outputs" / "bc_v2_evaluation_dashboard.png")
+        v1_cfg = BCTrainingConfig(
+            hidden_dims=tuple(int(h) for h in args.bc_hidden_dims),
+            max_epochs=int(args.bc_epochs),
+            seed=42,
+        )
+        v2_cfg = BCv2TrainingConfig(
+            window_size=int(args.bc_v2_window),
+            landmark_noise_std_m=float(args.bc_v2_noise_std),
+            max_epochs=int(args.bc_epochs),
+            seed=42,
+        )
+        _, _, v2_rep = run_temporal_bc_v2_experiment(
+            args.train_bc_v2,
+            scene_xml_path=args.scene_xml,
+            v1_config=v1_cfg,
+            v2_config=v2_cfg,
+            v1_policy_out_path=out_v1_multi,
+            v2_policy_out_path=out_v2,
+            report_json_path=out_v2_json,
+            report_md_path=out_v2_md,
+            plot_png_path=out_v2_plot,
+        )
+        print(format_temporal_bc_v2_report_markdown(v2_rep))
+        print(f"[Saved Multi-Ep BC v1 Checkpoint] {out_v1_multi}")
+        print(f"[Saved Temporal BC v2 Checkpoint] {out_v2}")
+        print(f"[Saved Temporal BC v2 Config]     {out_v2.with_suffix('.config.json')}")
+        print(f"[Saved Temporal BC v2 History]    {out_v2.with_suffix('.history.json')}")
+        print(f"[Saved Temporal BC v2 JSON]       {out_v2_json}")
+        print(f"[Saved Temporal BC v2 Markdown]   {out_v2_md}")
+        print(f"[Saved Temporal BC v2 Plot PNG]   {out_v2_plot}")
         if args.video is None and args.replay_episode is None:
             sim.close()
             return 0

@@ -2182,6 +2182,303 @@ def test_multi_episode_collection_protocol_curation_and_diversity_analytics(tmp_
     assert "Data Quantity vs. Data Diversity & Temporal Imitation Readiness Assessment" in md_out
 
 
+def test_temporal_bc_v2_causality_boundaries_persistence_tcn_and_mujoco(tmp_path: Path) -> None:
+    """Phase 10 verification for Temporal Behavior Cloning v2:
+    1. Temporal window construction & causality (zero future leakage: mutating frames t' > t never alters window at t)
+    2. Episode boundary isolation & buffer initialization/reset (edge-replicated init with 0 vel/dt; reset clears stale history)
+    3. Missing observations, hand-state exponential persistence decay, and timestamp handling
+    4. Training-only normalization, TCN model output shape/limit clipping, training reproducibility, and checkpoint save/load
+    5. Controller & MuJoCo closed-loop integration, targeted hand-dropout experiments, and comparative evaluation metrics
+    """
+    import json
+    from imitation.imitation_learning import BCTrainingConfig
+    from imitation.metrics import TrajectoryRecorder
+    from imitation.perception import HandObservation, PerceptionResult
+    from imitation.retargeting import UnitreeG1Retargeter
+    from imitation.sim import UnitreeG1Simulator
+    from imitation.temporal_bc import (
+        BCV2_FRAME_FEATURE_DIM,
+        BCv2TrainingConfig,
+        TemporalConvNetBCPolicy,
+        TemporalObservationBuffer,
+        extract_episode_temporal_windows,
+        format_temporal_bc_v2_report_markdown,
+        run_temporal_bc_v2_experiment,
+        train_bc_v2_tcn_model,
+    )
+
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=64, render_height=64)
+    ret = UnitreeG1Retargeter(sim.model)
+    joint_names = ret.joint_names
+    n_j = len(joint_names)
+    lower = ret.lower_limits.copy()
+    upper = ret.upper_limits.copy()
+    sim.close()
+
+    # ------------------------------------------------------------------
+    # (1, 2, 3) TemporalObservationBuffer initialization, causality, hand persistence decay & reset
+    # ------------------------------------------------------------------
+    buf = TemporalObservationBuffer(window_size=4, hand_decay_tau_s=0.25, hand_max_hold_s=0.60)
+    assert buf.num_buffered_frames == 0
+
+    base_pose = np.zeros((33, 3), dtype=np.float64)
+    base_pose[11] = [-0.18, 0.0, 0.0]
+    base_pose[12] = [0.18, 0.0, 0.0]
+    base_pose[23] = [-0.12, 0.45, 0.0]
+    base_pose[24] = [0.12, 0.45, 0.0]
+    base_pose[13] = [-0.22, 0.20, -0.15]
+    base_pose[14] = [0.22, 0.20, -0.15]
+    base_pose[15] = [-0.26, 0.15, -0.28]
+    base_pose[16] = [0.26, 0.15, -0.28]
+
+    lh_valid = np.zeros((21, 3), dtype=np.float64)
+    rh_valid = np.zeros((21, 3), dtype=np.float64)
+    for tip in (4, 8, 12, 16, 20):
+        lh_valid[tip] = [0.03, 0.09, -0.02]
+        rh_valid[tip] = [-0.03, 0.09, -0.02]
+
+    # Frame 0 push: pre-episode slots [0, 1, 2] must be initialized with zero velocity and dt=0
+    w0 = buf.push_frame(
+        base_pose,
+        np.full(33, 0.95),
+        lh_valid,
+        rh_valid,
+        np.array([0.92, 0.92]),
+        timestamp=0.0,
+        tracking_valid=True,
+    )
+    assert w0.shape == (4, BCV2_FRAME_FEATURE_DIM)
+    assert np.allclose(w0[0, 86:108], 0.0)
+    assert w0[-1, 82] == 1.0 and w0[-1, 83] == 1.0  # lh_obs_now=1, rh_obs_now=1
+    assert w0[-1, 84] == 1.0 and w0[-1, 85] == 1.0  # persistence weights = 1.0
+
+    # Frame 1 push with hand dropout (left_hand_3d=None, score=0) at t=0.05s:
+    # Verify exponential hand persistence decay: exp(-0.05 / 0.25) = exp(-0.2) ~= 0.81873
+    w1 = buf.push_frame(
+        base_pose + 0.01,
+        np.full(33, 0.95),
+        None,
+        None,
+        np.array([0.0, 0.0]),
+        timestamp=0.05,
+        tracking_valid=True,
+    )
+    expected_decay = float(np.exp(-0.05 / 0.25))
+    assert w1[-1, 82] == 0.0 and w1[-1, 83] == 0.0  # currently unobserved
+    assert abs(w1[-1, 84] - expected_decay) < 1e-6
+    assert np.allclose(w1[-1, 52:67], w0[-1, 52:67] * expected_decay)
+    # Fingertip radial velocity during dropout must be zero (no stale velocity extrapolation!)
+    assert np.allclose(w1[-1, 98:108], 0.0)
+
+    # Frame 2 push after max_hold_s (t=0.80s > 0.60s): hand persistence must decay completely to 0.0
+    w2 = buf.push_frame(
+        base_pose + 0.02,
+        np.full(33, 0.95),
+        None,
+        None,
+        np.array([0.0, 0.0]),
+        timestamp=0.80,
+        tracking_valid=True,
+    )
+    assert w2[-1, 84] == 0.0 and w2[-1, 85] == 0.0
+    assert np.allclose(w2[-1, 52:82], 0.0)
+
+    # Episode boundary reset must purge all history and hand persistence state
+    buf.reset()
+    assert buf.num_buffered_frames == 0
+    w_after_reset = buf.push_frame(
+        base_pose,
+        np.full(33, 0.95),
+        None,
+        None,
+        np.array([0.0, 0.0]),
+        timestamp=0.0,
+        tracking_valid=True,
+    )
+    assert w_after_reset[-1, 84] == 0.0  # zero stale hand bleed from previous episode!
+
+    # ------------------------------------------------------------------
+    # Build 4 synthetic multi-episode demonstrations & verify strict causality (zero future leakage)
+    # ------------------------------------------------------------------
+    ds_dir = tmp_path / "bcv2_ds"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    n_frames = 36
+
+    for ep_idx in range(4):
+        sim_ep = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=64, render_height=64)
+        ret_ep = UnitreeG1Retargeter(sim_ep.model)
+        rec = TrajectoryRecorder(joint_names=joint_names, task_label=f"temporal_wave_{ep_idx}")
+        rec.episode_id = f"ep_temp_{ep_idx:02d}"
+        for i in range(n_frames):
+            t = i / 25.0
+            phase = 2.0 * np.pi * (0.60 * t) + 0.30 * ep_idx
+            s1 = float(np.sin(phase))
+            c1 = float(np.cos(phase))
+
+            p3d = base_pose.astype(np.float32).copy()
+            p3d[13] = [-0.22 + 0.09 * s1, 0.22 - 0.06 * c1, -0.14 + 0.06 * s1]
+            p3d[15] = [-0.25 + 0.15 * s1, 0.15 - 0.12 * c1, -0.28 + 0.10 * s1]
+            p3d[14] = [0.22 - 0.09 * c1, 0.22 - 0.06 * s1, -0.14 - 0.06 * c1]
+            p3d[16] = [0.25 - 0.15 * c1, 0.15 - 0.12 * s1, -0.28 - 0.10 * c1]
+
+            lh = np.zeros((21, 3), dtype=np.float32)
+            rh = np.zeros((21, 3), dtype=np.float32)
+            curl = 0.5 * (1.0 + s1)
+            for tip in (4, 8, 12, 16, 20):
+                lh[tip] = [0.02, 0.04 + 0.08 * (1.0 - curl), -0.02]
+                rh[tip] = [0.02, 0.04 + 0.08 * curl, -0.02]
+
+            obs_s = PerceptionResult(
+                pose_detected=True,
+                pose_2d=None,
+                pose_3d=p3d,
+                pose_visibility=np.full(33, 0.95, dtype=np.float32),
+                pose_confidence=np.full(33, 0.95, dtype=np.float32),
+                left_hand=HandObservation("left", np.zeros((21, 3)), lh, 0.92, timestamp=t),
+                right_hand=HandObservation("right", np.zeros((21, 3)), rh, 0.92, timestamp=t),
+                occlusion_warning=False,
+                timestamp=t,
+                tracking_valid=True,
+            )
+            q_ref = ret_ep.retarget(obs_s).q_controlled.copy()
+
+            rec.append(
+                timestamp=t,
+                control_timestamp=t + 0.001,
+                frame_index=i,
+                pose_3d=p3d,
+                pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+                left_hand_pts=lh,
+                right_hand_pts=rh,
+                pose_conf=np.full(33, 0.95, dtype=np.float32),
+                pose_vis=np.full(33, 0.95, dtype=np.float32),
+                left_hand_score=0.92,
+                right_hand_score=0.92,
+                q_target=q_ref,
+                q_filtered=q_ref,
+                v_ref=np.zeros(n_j),
+                a_ref=np.zeros(n_j),
+                j_ref=np.zeros(n_j),
+                q_ctrl_cmd=q_ref,
+                applied_torques_nm=np.zeros(n_j),
+                q_actual=q_ref,
+                q_dot_actual=np.zeros(n_j),
+                ik_error_m=0.004,
+                occlusion_flag=False,
+            )
+        rec.stop()
+        rec.save(ds_dir / f"ep_temp_{ep_idx:02d}.npz")
+        sim_ep.close()
+
+    # Strict causality verification: corrupting future frames (t > 12) in an episode must have ZERO effect on windows [0..12]
+    ep0_path = ds_dir / "ep_temp_00.npz"
+    xw_clean, y_clean, ts_clean, hmask_clean = extract_episode_temporal_windows(ep0_path, window_size=4)
+    assert xw_clean.shape == (n_frames, 4, BCV2_FRAME_FEATURE_DIM)
+    assert y_clean.shape == (n_frames, n_j)
+    assert len(ts_clean) == n_frames
+    assert np.all(hmask_clean)
+
+    mut_path = tmp_path / "ep_future_mutated.npz"
+    d_mut = dict(np.load(ep0_path, allow_pickle=False))
+    p_mut = d_mut["human_pose_3d"].copy()
+    p_mut[13:] += 9.99  # massively alter all future frames t >= 13
+    d_mut["human_pose_3d"] = p_mut
+    np.savez_compressed(mut_path, **d_mut)
+    xw_mut, _, _, _ = extract_episode_temporal_windows(mut_path, window_size=4)
+    assert np.array_equal(xw_clean[:13], xw_mut[:13])  # bit-identical for all t <= 12 (zero future leakage!)
+
+    # ------------------------------------------------------------------
+    # (4) TCN training reproducibility, normalization invertibility, output bounds & checkpoint round-trip
+    # ------------------------------------------------------------------
+    cfg_v2 = BCv2TrainingConfig(
+        window_size=4,
+        conv_channels=(48, 32),
+        max_epochs=45,
+        patience=15,
+        landmark_noise_std_m=0.015,
+        augmentation_copies=1,
+        seed=99,
+    )
+    assert cfg_v2.receptive_field_frames == 4
+
+    pol_1, hist_1 = train_bc_v2_tcn_model(
+        xw_clean,
+        y_clean,
+        lower_limits=lower,
+        upper_limits=upper,
+        joint_names=joint_names,
+        config=cfg_v2,
+    )
+    pol_2, hist_2 = train_bc_v2_tcn_model(
+        xw_clean,
+        y_clean,
+        lower_limits=lower,
+        upper_limits=upper,
+        joint_names=joint_names,
+        config=cfg_v2,
+    )
+    assert hist_1.train_losses_norm_mse == hist_2.train_losses_norm_mse
+    assert np.allclose(pol_1.W_conv1, pol_2.W_conv1, atol=1e-12)
+    assert np.allclose(pol_1.W_conv2, pol_2.W_conv2, atol=1e-12)
+    assert np.allclose(pol_1.W_lin, pol_2.W_lin, atol=1e-12)
+
+    # Target normalization invertibility & output joint limit clipping
+    yn = pol_1.normalize_y(y_clean)
+    assert np.allclose(pol_1.denormalize_y(yn), y_clean, atol=1e-10)
+    q_single, fb_s = pol_1.predict_from_window(xw_clean[0])
+    q_batch, fb_b = pol_1.predict_from_window(xw_clean)
+    assert q_single.shape == (n_j,)
+    assert q_batch.shape == (n_frames, n_j)
+    assert fb_s is False and fb_b is False
+    assert np.all(q_batch >= lower - 1e-7) and np.all(q_batch <= upper + 1e-7)
+
+    # Checkpoint save & load equivalence
+    ckpt_v2 = tmp_path / "bcv2_ckpt.npz"
+    pol_1.save(ckpt_v2)
+    pol_loaded = TemporalConvNetBCPolicy.load(ckpt_v2)
+    q_loaded, _ = pol_loaded.predict_from_window(xw_clean)
+    assert np.allclose(q_batch, q_loaded, atol=1e-5)
+
+    # ------------------------------------------------------------------
+    # (5) Full Multi-Episode BC v1 vs Temporal BC v2 Experiment, Hand-Dropout Suite & Closed-Loop MuJoCo Rollout
+    # ------------------------------------------------------------------
+    out_v1 = tmp_path / "v1_pol.npz"
+    out_v2 = tmp_path / "v2_pol.npz"
+    out_json = tmp_path / "v2_rep.json"
+    out_md = tmp_path / "v2_rep.md"
+    out_plot = tmp_path / "v2_plot.png"
+
+    _, _, comp_rep = run_temporal_bc_v2_experiment(
+        ds_dir,
+        scene_xml_path=DEFAULT_SCENE_XML,
+        v1_config=BCTrainingConfig(hidden_dims=(48, 32), max_epochs=45, seed=99),
+        v2_config=cfg_v2,
+        v1_policy_out_path=out_v1,
+        v2_policy_out_path=out_v2,
+        report_json_path=out_json,
+        report_md_path=out_md,
+        plot_png_path=out_plot,
+    )
+
+    assert comp_rep.split_mode == "episode_level_3way"
+    assert len(comp_rep.train_episode_ids) == 2
+    assert len(comp_rep.val_episode_ids) == 1
+    assert len(comp_rep.test_episode_ids) == 1
+    assert len(set(comp_rep.train_episode_ids) & set(comp_rep.test_episode_ids)) == 0
+    assert len(comp_rep.hand_dropout_experiments) == 5
+    for ro in comp_rep.bc_v2_simulation_rollouts:
+        assert ro.rollout_succeeded is True
+        assert ro.position_limit_violations == 0
+        assert ro.velocity_limit_violations == 0
+        assert ro.acceleration_limit_violations == 0
+
+    assert out_v1.exists() and out_v2.exists() and out_json.exists() and out_md.exists() and out_plot.exists()
+    md_str = format_temporal_bc_v2_report_markdown(comp_rep)
+    assert "## 3. Phase-4 Targeted Hand-State Persistence & Dropout Experiments" in md_str
+    assert "## 4. Phase-8 Closed-Loop MuJoCo Simulation Rollout Comparison" in md_str
+
+
+
 
 
 

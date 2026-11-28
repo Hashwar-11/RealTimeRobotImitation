@@ -45,6 +45,7 @@ from imitation.imitation_learning import (
     BehavioralCloningPolicy,
     build_bc_observation_vector,
 )
+from imitation.temporal_bc import TemporalConvNetBCPolicy
 from imitation.perception import (
     LEFT_ELBOW,
     LEFT_INDEX,
@@ -448,7 +449,7 @@ def _evaluate_system_on_scenario(
     *,
     sim: UnitreeG1Simulator,
     retargeter: UnitreeG1Retargeter,
-    bc_policy: BehavioralCloningPolicy,
+    bc_policy: BehavioralCloningPolicy | TemporalConvNetBCPolicy,
     config: PolicyEvalBenchmarkConfig,
 ) -> SystemScenarioEvaluationResult:
     """Runs a single `(system_name, PerturbationSpec)` across all evaluated episodes in MuJoCo."""
@@ -566,6 +567,8 @@ def _evaluate_system_on_scenario(
         )
 
         # Reset retargeter, trajectory generator, controller, and MuJoCo state for this episode
+        if isinstance(bc_policy, TemporalConvNetBCPolicy):
+            bc_policy.reset_buffer()
         local_retargeter = UnitreeG1Retargeter(sim.model, ik_iterations=12, mirror_robot=retargeter.mirror_robot)
         traj_gen = AdaptiveTrajectoryGenerator(
             joint_names=names,
@@ -641,15 +644,27 @@ def _evaluate_system_on_scenario(
             elif system_name == SYSTEM_BC_POLICY:
                 if spec.category == "numerical_fault" and f_start <= i < f_end:
                     invalid_up_outputs += 1
-                obs_vec = build_bc_observation_vector(
-                    p3d_p[i],
-                    pconf_p[i],
-                    lh_p[i],
-                    rh_p[i],
-                    hsc_p[i],
-                )
                 fb_q = prev_q_sim if prev_q_sim is not None else neutral_q
-                q_up, had_fb = bc_policy.predict_from_vector(obs_vec, fallback_q=fb_q)
+                if isinstance(bc_policy, TemporalConvNetBCPolicy):
+                    q_up, had_fb = bc_policy.step_observation(
+                        p3d_p[i],
+                        pconf_p[i],
+                        lh_p[i],
+                        rh_p[i],
+                        hsc_p[i],
+                        timestamp=t,
+                        tracking_valid=bool(not occ_p[i]),
+                        fallback_q=fb_q,
+                    )
+                else:
+                    obs_vec = build_bc_observation_vector(
+                        p3d_p[i],
+                        pconf_p[i],
+                        lh_p[i],
+                        rh_p[i],
+                        hsc_p[i],
+                    )
+                    q_up, had_fb = bc_policy.predict_from_vector(obs_vec, fallback_q=fb_q)
                 if had_fb:
                     invalid_up_outputs += 1
                 mean_c = float(np.mean(np.clip(np.nan_to_num(pconf_p[i], nan=0.0), 0.0, 1.0)))
@@ -1116,7 +1131,11 @@ def run_policy_comparative_benchmark(
     if not ckpt_p.exists():
         raise FileNotFoundError(f"BC policy checkpoint not found: {ckpt_p} (Benchmark never retrains models automatically).")
 
-    bc_policy = BehavioralCloningPolicy.load(ckpt_p)
+    ckpt_data = np.load(ckpt_p, allow_pickle=False)
+    if "policy_version" in ckpt_data and str(ckpt_data["policy_version"]) == "bc_v2_tcn":
+        bc_policy: BehavioralCloningPolicy | TemporalConvNetBCPolicy = TemporalConvNetBCPolicy.load(ckpt_p)
+    else:
+        bc_policy = BehavioralCloningPolicy.load(ckpt_p)
 
     sim = UnitreeG1Simulator(scene_xml_path, render_width=160, render_height=120)
     try:
@@ -1425,10 +1444,18 @@ def save_policy_benchmark_plot(
     rh = np.asarray(sample_episode_data.get("right_hand_3d", np.full((len(p3d), 21, 3), np.nan)), dtype=np.float64)
     hsc = np.asarray(sample_episode_data.get("hand_scores", np.full((len(p3d), 2), 0.95)), dtype=np.float64)
 
-    bc_preds = np.stack([
-        bc_policy.predict_from_vector(build_bc_observation_vector(p3d[i], pconf[i], lh[i], rh[i], hsc[i]))[0]
-        for i in range(len(p3d))
-    ])
+    if isinstance(bc_policy, TemporalConvNetBCPolicy):
+        bc_policy.reset_buffer()
+        ts_s = np.asarray(sample_episode_data.get("timestamps", np.arange(len(p3d)) * 0.04), dtype=np.float64)
+        bc_preds = np.stack([
+            bc_policy.step_observation(p3d[i], pconf[i], lh[i], rh[i], hsc[i], timestamp=float(ts_s[i]))[0]
+            for i in range(len(p3d))
+        ])
+    else:
+        bc_preds = np.stack([
+            bc_policy.predict_from_vector(build_bc_observation_vector(p3d[i], pconf[i], lh[i], rh[i], hsc[i]))[0]
+            for i in range(len(p3d))
+        ])
     names = retargeter.joint_names
 
     def draw_overlay(x0: int, y0: int, x1: int, y1: int, title: str, j_name: str) -> None:
