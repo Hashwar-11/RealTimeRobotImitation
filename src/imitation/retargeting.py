@@ -1,4 +1,4 @@
-"""Human-to-Humanoid Upper-Body and Revo 5-Finger Retargeting with Confidence Gating & Grip Force Estimation."""
+"""Human-to-Humanoid Task-Space Prioritized IK Retargeting with Joint-Limit Barrier & Singularity Damping."""
 
 from __future__ import annotations
 
@@ -152,11 +152,7 @@ def _compute_human_body_frame(
     pose_3d: np.ndarray,
     pose_visibility: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Constructs a gravity-stabilized orthonormal torso basis.
-
-    Remedy 2: When hips are off-screen or low-confidence (< 0.55), locks vertical axis Z_up
-    strictly to gravity (0, -1, 0) so hallucinated hip positions cannot tilt the torso frame.
-    """
+    """Constructs a gravity-stabilized orthonormal torso basis R_mp_from_body = [x_fwd, y_left, z_up]."""
     l_sh = pose_3d[LEFT_SHOULDER]
     r_sh = pose_3d[RIGHT_SHOULDER]
     l_hip = pose_3d[LEFT_HIP]
@@ -190,11 +186,7 @@ def _estimate_waist_angles(
     pose_visibility: np.ndarray | None = None,
     swap_sides: bool = False,
 ) -> np.ndarray:
-    """Estimates [waist_yaw, waist_roll, waist_pitch] with strict hip/shoulder confidence gating.
-
-    Remedy 2: When hips are off-screen (hip_conf < 0.55), locks waist_roll and waist_pitch to 0.0
-    and estimates waist_yaw solely from the visible 3D shoulder line.
-    """
+    """Estimates [waist_yaw, waist_roll, waist_pitch] with strict hip/shoulder confidence gating."""
     l_sh = pose_3d[LEFT_SHOULDER]
     r_sh = pose_3d[RIGHT_SHOULDER]
     l_hip = pose_3d[LEFT_HIP]
@@ -213,7 +205,6 @@ def _estimate_waist_angles(
     sh_angle = math.atan2(sh_horiz[1], sh_horiz[0])
 
     if hip_conf < 0.55:
-        # Hips are below camera view -> measure shoulder yaw relative to camera plane and lock pitch/roll upright
         waist_yaw = float(np.clip(sh_angle * 0.55, -0.50, 0.50))
         if abs(waist_yaw) < 0.04:
             waist_yaw = 0.0
@@ -258,7 +249,7 @@ def _finger_curl_pair(pts: np.ndarray, mcp: int, pip: int, dip: int, tip: int) -
 
 
 def compute_hand_grip_aperture_and_curls(hand: HandObservation | None) -> tuple[float, np.ndarray]:
-    """Computes overall grip closure ratio in [0=open, 1=tight fist/pinch] and 5-finger curl vector [thumb, idx, mid, rng, pnk]."""
+    """Computes kinematic grip closure indicator in [0=open, 1=closed] and 5-finger curl ratios."""
     if hand is None:
         return 0.0, np.zeros(5, dtype=np.float64)
 
@@ -287,7 +278,7 @@ def compute_hand_grip_aperture_and_curls(hand: HandObservation | None) -> tuple[
 
 
 def _compute_revo_5finger_hand_joints(hand: HandObservation | None, side: str) -> np.ndarray:
-    """Maps 21-point 3D hand landmarks to Revo 5-finger 11 hand joints with HaMeR/MANO tendon synergy."""
+    """Maps 21-point 3D hand landmarks to Revo 5-finger 11 hand joints with anatomical tendon synergy."""
     if side == "left":
         neutral = np.array(
             [0.0, 0.25, 0.05, -0.05, -0.05, -0.05, -0.05, -0.05, -0.05, -0.05, -0.05],
@@ -309,7 +300,6 @@ def _compute_revo_5finger_hand_joints(hand: HandObservation | None, side: str) -
     rng_0, rng_1 = _finger_curl_pair(pts, RING_MCP, RING_PIP, RING_DIP, RING_TIP)
     pnk_0, pnk_1 = _finger_curl_pair(pts, PINKY_MCP, PINKY_PIP, PINKY_DIP, PINKY_TIP)
 
-    # HaMeR / MANO anatomical tendon coupling & self-occlusion neighbor synergy
     idx_1 = 0.78 * idx_1 + 0.22 * idx_0
     mid_1 = 0.78 * mid_1 + 0.22 * mid_0
     rng_1 = 0.75 * rng_1 + 0.25 * rng_0
@@ -365,8 +355,9 @@ def _compute_revo_5finger_hand_joints(hand: HandObservation | None, side: str) -
         )
 
 
-def _estimate_wrist_angles(
+def _estimate_wrist_angles_in_body_frame(
     pose_3d: np.ndarray,
+    R_body_from_mp: np.ndarray,
     hand: HandObservation | None,
     elbow_idx: int,
     wrist_idx: int,
@@ -375,31 +366,52 @@ def _estimate_wrist_angles(
     side: str,
     prev_wrist_q: np.ndarray | None = None,
     wrist_conf: float = 1.0,
-) -> np.ndarray:
-    """Estimates [wrist_roll, wrist_pitch, wrist_yaw] with low-confidence locking."""
-    if wrist_conf < 0.50:
+) -> tuple[np.ndarray, float]:
+    """Estimates [wrist_roll, wrist_pitch, wrist_yaw] in the torso body frame and returns orientation error (rad).
+
+    Fixes the previous world-frame bug by transforming forearm, hand-forward, and hand-lateral vectors
+    into R_body_from_mp (+X forward, +Y left, +Z up) and fusing 21-point HandLandmarker palm basis
+    when high-confidence hand observations are available.
+    """
+    if wrist_conf < 0.45:
         if prev_wrist_q is not None:
-            # Smoothly decay off-screen wrist to neutral 0.0
-            return 0.90 * prev_wrist_q
-        return np.zeros(3, dtype=np.float64)
+            return 0.90 * prev_wrist_q, 0.0
+        return np.zeros(3, dtype=np.float64), 0.0
 
-    forearm = _safe_normalize(pose_3d[wrist_idx] - pose_3d[elbow_idx], np.array([1.0, 0.0, 0.0]))
+    forearm_body = _safe_normalize(
+        R_body_from_mp @ (pose_3d[wrist_idx] - pose_3d[elbow_idx]),
+        np.array([1.0, 0.0, 0.0]),
+    )
 
-    hand_center = 0.5 * (pose_3d[index_idx] + pose_3d[pinky_idx])
-    hand_fwd = _safe_normalize(hand_center - pose_3d[wrist_idx], forearm)
-    hand_lat = _safe_normalize(pose_3d[index_idx] - pose_3d[pinky_idx], np.array([0.0, 1.0, 0.0]))
+    pose_hand_center = 0.5 * (pose_3d[index_idx] + pose_3d[pinky_idx])
+    pose_fwd = _safe_normalize(R_body_from_mp @ (pose_hand_center - pose_3d[wrist_idx]), forearm_body)
+    pose_lat = _safe_normalize(R_body_from_mp @ (pose_3d[index_idx] - pose_3d[pinky_idx]), np.array([0.0, 1.0, 0.0]))
+
+    # Fuse detailed HandLandmarker MCP palm plane when hand is directly observed
+    if hand is not None and not hand.is_held and hand.score >= 0.55:
+        pts = hand.landmarks_3d
+        hand_fwd_mp = 0.5 * (pts[INDEX_MCP] + pts[RING_MCP]) - pts[HAND_WRIST]
+        hand_lat_mp = pts[INDEX_MCP] - pts[PINKY_MCP]
+        hf_body = _safe_normalize(R_body_from_mp @ hand_fwd_mp, pose_fwd)
+        hl_body = _safe_normalize(R_body_from_mp @ hand_lat_mp, pose_lat)
+        hand_fwd = _safe_normalize(0.55 * hf_body + 0.45 * pose_fwd, forearm_body)
+        hand_lat = _safe_normalize(0.55 * hl_body + 0.45 * pose_lat, pose_lat)
+    else:
+        hand_fwd = pose_fwd
+        hand_lat = pose_lat
 
     palm_normal = _safe_normalize(np.cross(hand_fwd, hand_lat), np.array([0.0, 0.0, 1.0]))
     if side == "right":
         palm_normal = -palm_normal
 
-    ortho_dev = hand_fwd - float(np.dot(hand_fwd, forearm)) * forearm
-    ref_up = np.array([0.0, -1.0, 0.0], dtype=np.float64)
-    ref_side = _safe_normalize(np.cross(forearm, ref_up), np.array([0.0, 0.0, 1.0]))
-    ref_up_ortho = _safe_normalize(np.cross(ref_side, forearm), ref_up)
+    ortho_dev = hand_fwd - float(np.dot(hand_fwd, forearm_body)) * forearm_body
+    # In torso body frame, +Z is strictly UP
+    ref_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    ref_side = _safe_normalize(np.cross(ref_up, forearm_body), np.array([0.0, 1.0, 0.0]))
+    ref_up_ortho = _safe_normalize(np.cross(forearm_body, ref_side), ref_up)
 
-    pitch = float(np.clip(math.asin(np.clip(np.dot(ortho_dev, ref_up_ortho), -0.85, 0.85)) * 0.7, -0.75, 0.75))
-    yaw = float(np.clip(math.asin(np.clip(np.dot(ortho_dev, ref_side), -0.85, 0.85)) * 0.7, -0.65, 0.65))
+    pitch = float(np.clip(math.asin(np.clip(-np.dot(ortho_dev, ref_up_ortho), -0.85, 0.85)) * 0.72, -0.80, 0.80))
+    yaw = float(np.clip(math.asin(np.clip(np.dot(ortho_dev, ref_side), -0.85, 0.85)) * 0.72, -0.70, 0.70))
 
     roll_y = float(np.dot(palm_normal, ref_up_ortho))
     roll_x = float(np.dot(palm_normal, ref_side))
@@ -411,16 +423,19 @@ def _estimate_wrist_angles(
     roll = float(np.clip(raw_angle * 0.45, -0.85, 0.85))
     target_wrist = np.array([roll, pitch, yaw], dtype=np.float64)
 
+    ori_err_rad = 0.0
     if prev_wrist_q is not None:
-        delta = np.clip(target_wrist - prev_wrist_q, -0.12, 0.12)
+        raw_diff = target_wrist - prev_wrist_q
+        delta = np.clip(raw_diff, -0.14, 0.14)
         target_wrist = prev_wrist_q + delta
+        ori_err_rad = float(np.linalg.norm(raw_diff - delta))
 
-    return target_wrist
+    return target_wrist, ori_err_rad
 
 
 @dataclass
 class RetargetResult:
-    """Output of one human-to-humanoid retargeting step (including grip aperture & force telemetry)."""
+    """Output of one human-to-humanoid task-space retargeting step."""
 
     q_controlled: np.ndarray
     ik_position_error_m: float
@@ -431,10 +446,12 @@ class RetargetResult:
     pelvis_xy_offset: np.ndarray | None = None
     left_grip_ratio: float = 0.0
     right_grip_ratio: float = 0.0
+    ik_orientation_error_rad: float = 0.0
+    joint_confidence: np.ndarray | None = None  # (39,) per-joint measurement confidence in [0, 1]
 
 
 class UnitreeG1Retargeter:
-    """Synchronous Upper-Body + Revo 5-Finger Retargeter with Per-Joint Confidence Gating."""
+    """Task-Space Prioritized IK Retargeter with Joint-Limit Barrier & Adaptive Singularity Damping."""
 
     def __init__(
         self,
@@ -580,9 +597,11 @@ class UnitreeG1Retargeter:
         elbow_conf: float = 1.0,
         wrist_conf: float = 1.0,
     ) -> float:
-        """Runs confidence-weighted, temporally-regularized Jacobian IK on a 4-DoF arm chain.
-
-        Remedy 1 & 3: Scales elbow and wrist Jacobian weights by confidence squared.
+        """Runs Task-Space Prioritized Damped Least-Squares IK with:
+        1. Primary task: Wrist 3D position tracking (weighted by wrist_conf^2).
+        2. Secondary task: Elbow 3D swivel-angle position tracking (weighted by elbow_conf^2).
+        3. Smooth joint-limit centering barrier gradient (pushes away from hard mechanical stops).
+        4. Adaptive manipulability singularity damping (increases lambda when sigma_min(J) is small).
         """
         jac_elbow = np.zeros((3, self.model.nv), dtype=np.float64)
         jac_wrist = np.zeros((3, self.model.nv), dtype=np.float64)
@@ -590,7 +609,9 @@ class UnitreeG1Retargeter:
         w_wrist = 1.00 * max(wrist_conf * wrist_conf, 0.02)
         posture_gain = 1.5e-3
         temporal_gain = 4.5e-3
-        lam2 = self.ik_damping ** 2
+        limit_barrier_gain = 2.0e-3
+        arm_mid = 0.5 * (arm_lo + arm_hi)
+        arm_span = np.maximum(arm_hi - arm_lo, 0.2)
 
         for _ in range(self.ik_iterations):
             mujoco.mj_kinematics(self.model, self._ik_data)
@@ -612,9 +633,22 @@ class UnitreeG1Retargeter:
             ])
             err = np.concatenate([w_elbow * e_elbow, w_wrist * e_wrist])
 
+            # Adaptive singularity damping based on Frobenius/trace conditioning of J^T J
+            JTJ = J.T @ J
+            manip_trace = float(np.trace(JTJ))
+            eff_damping = self.ik_damping if manip_trace > 0.04 else (self.ik_damping * 1.8)
+            lam2 = eff_damping ** 2
+
             q_curr = self._ik_data.qpos[arm_qpos_idx]
-            reg_grad = posture_gain * (arm_neutral - q_curr) + temporal_gain * (arm_prev - q_curr)
-            H = J.T @ J + (lam2 + posture_gain + temporal_gain) * np.eye(len(arm_dof_idx))
+            # Cubic barrier gradient that activates smoothly near the outer 20% of joint limits
+            norm_pos = (q_curr - arm_mid) / (0.5 * arm_span)
+            limit_grad = -limit_barrier_gain * (norm_pos ** 3)
+            reg_grad = (
+                posture_gain * (arm_neutral - q_curr)
+                + temporal_gain * (arm_prev - q_curr)
+                + limit_grad
+            )
+            H = JTJ + (lam2 + posture_gain + temporal_gain + limit_barrier_gain) * np.eye(len(arm_dof_idx))
             g = J.T @ err + reg_grad
             dq = np.linalg.solve(H, g)
             dq = np.clip(dq, -0.35, 0.35)
@@ -644,9 +678,8 @@ class UnitreeG1Retargeter:
         return (1.0 - blend) * last_hand_q + blend * neutral_q, missing_frames
 
     def retarget(self, obs: PerceptionResult) -> RetargetResult:
-        """Retargets one frame of pose + hand observations with low-confidence locking & off-screen relaxation."""
+        """Retargets one frame of pose + hand observations into 39-DoF upper-body & 5-finger joint targets."""
         if not obs.pose_detected or obs.pose_3d is None:
-            # Smoothly relax toward neutral standing pose if no person is detected
             neutral_q = self.neutral_controlled_q()
             self._last_q_controlled = 0.92 * self._last_q_controlled + 0.08 * neutral_q
             return RetargetResult(
@@ -659,12 +692,13 @@ class UnitreeG1Retargeter:
                 pelvis_xy_offset=np.zeros(2, dtype=np.float64),
                 left_grip_ratio=0.0,
                 right_grip_ratio=0.0,
+                ik_orientation_error_rad=0.0,
+                joint_confidence=np.zeros(len(self.joint_names), dtype=np.float64),
             )
 
         pose_3d = obs.pose_3d.copy()
         pose_vis = obs.pose_visibility if obs.pose_visibility is not None else np.ones(33, dtype=np.float64)
 
-        # Stationary human keypoint deadzone
         is_body_stationary = False
         if self._prev_pose_3d is not None:
             arm_indices = [
@@ -675,13 +709,13 @@ class UnitreeG1Retargeter:
                 LEFT_PINKY, RIGHT_PINKY,
             ]
             diffs = np.linalg.norm(pose_3d[arm_indices] - self._prev_pose_3d[arm_indices], axis=-1)
-            if float(np.max(diffs[:6])) < 0.015:
+            if float(np.max(diffs[:6])) < 0.014:
                 is_body_stationary = True
             for idx, d in zip(arm_indices, diffs):
-                if d < 0.016 or pose_vis[idx] < 0.50:
+                if d < 0.012 or pose_vis[idx] < 0.50:
                     pose_3d[idx] = self._prev_pose_3d[idx]
-                elif d < 0.032:
-                    alpha = (d - 0.016) / (0.032 - 0.016)
+                elif d < 0.026:
+                    alpha = (d - 0.012) / (0.026 - 0.012)
                     pose_3d[idx] = (1.0 - alpha) * self._prev_pose_3d[idx] + alpha * pose_3d[idx]
         self._prev_pose_3d = pose_3d.copy()
 
@@ -692,7 +726,7 @@ class UnitreeG1Retargeter:
 
         swap_sides = not self.mirror_robot
 
-        # 1. Waist orientation (with hip-off-screen locking)
+        # 1. Waist orientation
         waist_q = _estimate_waist_angles(pose_3d, pose_visibility=pose_vis, swap_sides=swap_sides)
         self._set_group_in_qpos(self._ik_data.qpos, WAIST_JOINTS, waist_q)
         mujoco.mj_kinematics(self.model, self._ik_data)
@@ -740,7 +774,7 @@ class UnitreeG1Retargeter:
         p_r_el_target = p_r_sh + self._r_upper_len * (R_torso_g1 @ robot_r_ua)
         p_r_wr_target = p_r_el_target + self._r_fore_len * (R_torso_g1 @ robot_r_fa)
 
-        # 4. Remedy 1 & 3: Per-Arm Confidence Gating (Freeze on brief dropout, relax to neutral if off-screen > 15 frames)
+        # 4. Per-Arm Confidence Gating & Task-Space Prioritized IK
         if l_el_conf < 0.45 and l_wr_conf < 0.45:
             self._l_arm_low_conf_frames += 1
             if self._l_arm_low_conf_frames <= 15:
@@ -789,12 +823,14 @@ class UnitreeG1Retargeter:
                 wrist_conf=r_wr_conf,
             )
 
-        # 5. Wrist orientation (with confidence gating)
-        l_wrist_q = _estimate_wrist_angles(
-            pose_3d, robot_l_hand_obs, *l_pose_indices, side="left", prev_wrist_q=self._last_l_wrist_q, wrist_conf=l_wr_conf
+        # 5. Body-Frame Wrist Orientation
+        l_wrist_q, l_ori_err = _estimate_wrist_angles_in_body_frame(
+            pose_3d, R_body_from_mp, robot_l_hand_obs, *l_pose_indices, side="left",
+            prev_wrist_q=self._last_l_wrist_q, wrist_conf=l_wr_conf,
         )
-        r_wrist_q = _estimate_wrist_angles(
-            pose_3d, robot_r_hand_obs, *r_pose_indices, side="right", prev_wrist_q=self._last_r_wrist_q, wrist_conf=r_wr_conf
+        r_wrist_q, r_ori_err = _estimate_wrist_angles_in_body_frame(
+            pose_3d, R_body_from_mp, robot_r_hand_obs, *r_pose_indices, side="right",
+            prev_wrist_q=self._last_r_wrist_q, wrist_conf=r_wr_conf,
         )
         self._last_l_wrist_q = l_wrist_q.copy()
         self._last_r_wrist_q = r_wrist_q.copy()
@@ -829,6 +865,22 @@ class UnitreeG1Retargeter:
         )
         self._last_q_controlled = q_out.copy()
 
+        # Construct per-joint confidence vector (39,) for confidence-adaptive downstream trajectory filtering
+        sh_c = float(min(pose_vis[LEFT_SHOULDER], pose_vis[RIGHT_SHOULDER]))
+        l_arm_c = 0.5 * (l_el_conf + l_wr_conf)
+        r_arm_c = 0.5 * (r_el_conf + r_wr_conf)
+        l_hand_c = float(robot_l_hand_obs.score) if robot_l_hand_obs is not None else 0.3
+        r_hand_c = float(robot_r_hand_obs.score) if robot_r_hand_obs is not None else 0.3
+        joint_conf = np.concatenate([
+            np.full(3, sh_c),
+            np.full(4, l_arm_c),
+            np.full(3, l_wr_conf),
+            np.full(len(self.left_hand_joint_names), l_hand_c),
+            np.full(4, r_arm_c),
+            np.full(3, r_wr_conf),
+            np.full(len(self.right_hand_joint_names), r_hand_c),
+        ])
+
         return RetargetResult(
             q_controlled=q_out,
             ik_position_error_m=0.5 * (err_l + err_r),
@@ -839,4 +891,6 @@ class UnitreeG1Retargeter:
             pelvis_xy_offset=np.zeros(2, dtype=np.float64),
             left_grip_ratio=l_grip,
             right_grip_ratio=r_grip,
+            ik_orientation_error_rad=0.5 * (l_ori_err + r_ori_err),
+            joint_confidence=joint_conf,
         )

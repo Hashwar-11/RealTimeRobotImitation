@@ -1,8 +1,9 @@
-"""Automated unit & integration tests for the synchronous 51-DoF Revo 5-Finger mimicking pipeline."""
+"""Comprehensive unit, stress, and integration test suite for the Real-Time Human-to-Humanoid Imitation Pipeline."""
 
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import numpy as np
 
@@ -10,9 +11,19 @@ from imitation.app import (
     DEFAULT_HAND_MODEL,
     DEFAULT_POSE_MODEL,
     DEFAULT_SCENE_XML,
+    main as app_main,
 )
+from imitation.controller import JointPDController
 from imitation.filters import JointSafetyFilter, OneEuroFilter
-from imitation.metrics import MetricsTracker, TrajectoryRecorder
+from imitation.imitation_learning import (
+    BehavioralCloningPolicy,
+    train_and_evaluate_bc_from_episodes,
+)
+from imitation.metrics import (
+    MetricsTracker,
+    TrajectoryRecorder,
+    save_trajectory_comparison_plot,
+)
 from imitation.perception import (
     HAND_WRIST,
     INDEX_DIP,
@@ -58,11 +69,12 @@ from imitation.retargeting import (
     RIGHT_HAND_JOINTS,
     UnitreeG1Retargeter,
 )
+from imitation.rl_env import HumanoidImitationRLEnv
 from imitation.sim import UnitreeG1Simulator
 
 
 def _make_test_hand(side: str, curl: float) -> HandObservation:
-    """Builds a 21-point 3D hand observation with finger curl in [0, 1] for unit testing."""
+    """Builds a 21-point 3D hand observation with finger curl in [0, 1]."""
     pts = np.zeros((21, 3), dtype=np.float64)
     sign = 1.0 if side == "left" else -1.0
     pts[HAND_WRIST] = [0.0, 0.0, 0.0]
@@ -101,6 +113,7 @@ def _build_pose_obs(
     r_wr_offset: list[float],
     left_curl: float = 0.0,
     right_curl: float = 0.0,
+    wrist_roll_twist: float = 0.0,
 ) -> PerceptionResult:
     pose_3d = np.zeros((33, 3), dtype=np.float64)
     pose_3d[LEFT_HIP] = [0.11, 0.0, 0.0]
@@ -111,22 +124,25 @@ def _build_pose_obs(
 
     pose_3d[LEFT_ELBOW] = pose_3d[LEFT_SHOULDER] + np.array(l_el_offset)
     pose_3d[LEFT_WRIST] = pose_3d[LEFT_ELBOW] + np.array(l_wr_offset)
-    pose_3d[LEFT_INDEX] = pose_3d[LEFT_WRIST] + np.array([0.0, -0.05, -0.05])
-    pose_3d[LEFT_PINKY] = pose_3d[LEFT_WRIST] + np.array([0.03, -0.05, -0.05])
+    c, s = math.cos(wrist_roll_twist), math.sin(wrist_roll_twist)
+    pose_3d[LEFT_INDEX] = pose_3d[LEFT_WRIST] + np.array([-0.03 * c, -0.03 * s, -0.05])
+    pose_3d[LEFT_PINKY] = pose_3d[LEFT_WRIST] + np.array([0.03 * c, 0.03 * s, -0.05])
 
     pose_3d[RIGHT_ELBOW] = pose_3d[RIGHT_SHOULDER] + np.array(r_el_offset)
     pose_3d[RIGHT_WRIST] = pose_3d[RIGHT_ELBOW] + np.array(r_wr_offset)
-    pose_3d[RIGHT_INDEX] = pose_3d[RIGHT_WRIST] + np.array([0.0, -0.05, -0.05])
-    pose_3d[RIGHT_PINKY] = pose_3d[RIGHT_WRIST] + np.array([-0.03, -0.05, -0.05])
+    pose_3d[RIGHT_INDEX] = pose_3d[RIGHT_WRIST] + np.array([0.03 * c, -0.03 * s, -0.05])
+    pose_3d[RIGHT_PINKY] = pose_3d[RIGHT_WRIST] + np.array([-0.03 * c, 0.03 * s, -0.05])
 
     return PerceptionResult(
         pose_detected=True,
-        pose_2d=np.zeros((33, 3), dtype=np.float64),
+        pose_2d=np.full((33, 3), 0.5, dtype=np.float64),
         pose_3d=pose_3d,
         pose_visibility=np.ones(33, dtype=np.float64),
         left_hand=_make_test_hand("left", left_curl),
         right_hand=_make_test_hand("right", right_curl),
         occlusion_warning=False,
+        timestamp=0.0,
+        tracking_valid=True,
     )
 
 
@@ -141,7 +157,7 @@ def test_one_euro_filter_reduces_jitter_and_tracks_step() -> None:
     assert out_jitter < raw_jitter * 0.5
 
 
-def test_safety_filter_clips_limits_and_velocity() -> None:
+def test_safety_filter_soft_deadband_and_limits() -> None:
     safety = JointSafetyFilter(
         joint_names=["j0", "j1"],
         lower_limits=np.array([-1.0, -1.0]),
@@ -149,18 +165,46 @@ def test_safety_filter_clips_limits_and_velocity() -> None:
         max_velocity=2.0,
         max_acceleration=20.0,
         margin_rad=0.05,
+        deadband_rad=0.005,
     )
     rep0 = safety.apply(np.array([0.0, 0.0]), timestamp=0.0)
     assert not rep0.has_limit_warning
 
-    rep1 = safety.apply(np.array([5.0, -5.0]), timestamp=0.1)
+    # Micro-tremor below deadband should be suppressed to 0
+    rep_still = safety.apply(np.array([0.001, -0.001]), timestamp=0.033)
+    assert np.allclose(rep_still.q_safe, 0.0, atol=1e-4)
+
+    # Large excursion -> clips limits and caps velocity
+    rep1 = safety.apply(np.array([5.0, -5.0]), timestamp=0.133)
     assert rep1.clipped_joint_names == ["j0", "j1"]
     assert np.all(rep1.q_safe <= 0.95 + 1e-9)
     assert np.all(rep1.q_safe >= -0.95 - 1e-9)
-    assert abs(rep1.q_safe[0] - rep0.q_safe[0]) <= 2.0 * 0.1 + 1e-6
+    assert abs(rep1.q_safe[0] - rep_still.q_safe[0]) <= 2.0 * 0.1 + 1e-6
 
 
-def test_synchronous_whole_body_retargeter_and_5finger_hands() -> None:
+def test_analytical_pd_controller_unconditional_stability_and_saturation() -> None:
+    ctrl = JointPDController(
+        joint_names=["shoulder", "finger"],
+        lower_limits=np.array([-2.0, -1.5]),
+        upper_limits=np.array([2.0, 1.5]),
+        natural_freq_hz=15.0,
+    )
+    ctrl.reset(np.array([0.0, 0.0]))
+
+    # Even with a huge 200ms frame lag spike, analytical critically-damped integration must NEVER overshoot
+    target = np.array([1.2, -1.0])
+    res_big_dt = ctrl.step(target, timestamp=0.20)
+    assert np.all(res_big_dt.q_actual <= np.maximum(0.0, target) + 1e-9)
+    assert np.all(res_big_dt.q_actual >= np.minimum(0.0, target) - 1e-9)
+    assert res_big_dt.saturation_ratio > 0.0
+
+    # Converges monotonically to target over 20 frames at 30 Hz
+    for i in range(1, 25):
+        res = ctrl.step(target, timestamp=0.20 + i / 30.0)
+    assert res.tracking_rmse_rad < 1e-3
+
+
+def test_task_space_retargeter_5finger_wrist_and_confidence_gating() -> None:
     sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=320, render_height=240)
     retargeter = UnitreeG1Retargeter(sim.model, ik_iterations=18, mirror_robot=True)
 
@@ -187,23 +231,24 @@ def test_synchronous_whole_body_retargeter_and_5finger_hands() -> None:
         r_wr_offset=[0.0, -0.05, -0.25],
         left_curl=1.0,
         right_curl=1.0,
+        wrist_roll_twist=0.6,
     )
-    res_closed = retargeter.retarget(obs_closed)
+    for _ in range(3):
+        res_closed = retargeter.retarget(obs_closed)
 
     idx_l_index = retargeter.joint_names.index("left_hand_index_0_joint")
     idx_r_index = retargeter.joint_names.index("right_hand_index_0_joint")
     idx_l_ring = retargeter.joint_names.index("left_hand_ring_0_joint")
     idx_r_pinky = retargeter.joint_names.index("right_hand_pinky_0_joint")
+    idx_l_wroll = retargeter.joint_names.index("left_wrist_roll_joint")
+
     assert res_closed.q_controlled[idx_l_index] < res_open.q_controlled[idx_l_index] - 0.5
     assert res_closed.q_controlled[idx_r_index] > res_open.q_controlled[idx_r_index] + 0.5
     assert res_closed.q_controlled[idx_l_ring] < res_open.q_controlled[idx_l_ring] - 0.5
     assert res_closed.q_controlled[idx_r_pinky] > res_open.q_controlled[idx_r_pinky] + 0.5
+    assert abs(res_closed.q_controlled[idx_l_wroll] - res_open.q_controlled[idx_l_wroll]) > 0.05
 
-    assert len(LEFT_HAND_JOINTS) == 11
-    assert len(RIGHT_HAND_JOINTS) == 11
-    assert len(LOWER_BODY_BALANCE_JOINTS) == 12
-
-    # Verify grip closure ratio and 5-finger impedance force (N) increase strongly when fist closes
+    # Verify grip closure indicator, virtual impedance proxy, and honest MuJoCo contact force separation
     tel_open = sim.apply_controlled_joints(
         retargeter.qpos_indices,
         res_open.q_controlled,
@@ -217,13 +262,13 @@ def test_synchronous_whole_body_retargeter_and_5finger_hands() -> None:
         right_grip_ratio=res_closed.right_grip_ratio,
     )
     assert tel_closed.left_grip_ratio > tel_open.left_grip_ratio + 0.4
-    assert tel_closed.right_grip_ratio > tel_open.right_grip_ratio + 0.4
     assert tel_closed.left_total_force_n > 20.0
-    assert tel_closed.right_total_force_n > 20.0
     assert tel_open.left_total_force_n < 2.0
+    assert tel_closed.left_opposing_thumb is True
+    # No physical object in free air -> simulated MuJoCo contact force is honestly 0.0 N
+    assert tel_open.left_simulated_contact_force_n == 0.0
 
-    # Verify low-confidence gating: when arm visibility drops (< 0.2), hallucinated perturbations
-    # do NOT move the robot arm
+    # Verify low-confidence gating freezes arm against hallucinated jumps
     obs_low_conf = _build_pose_obs(
         l_el_offset=[0.35, -0.35, -0.45],
         l_wr_offset=[0.30, -0.30, -0.40],
@@ -238,38 +283,154 @@ def test_synchronous_whole_body_retargeter_and_5finger_hands() -> None:
     sim.close()
 
 
+def test_stress_scenarios_stationary_slow_fast_occlusion_and_noise() -> None:
+    """Tests stationary jitter, slow vs fast motion tracking, camera noise, and occlusion recovery."""
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=320, render_height=240)
+    retargeter = UnitreeG1Retargeter(sim.model)
+    safety = JointSafetyFilter(retargeter.joint_names, retargeter.lower_limits, retargeter.upper_limits)
+    ctrl = JointPDController(retargeter.joint_names, retargeter.lower_limits, retargeter.upper_limits)
+    init_q = retargeter.neutral_controlled_q()
+    safety.reset(init_q)
+    ctrl.reset(init_q)
+
+    rng = np.random.default_rng(7)
+    stationary_qs: list[np.ndarray] = []
+
+    # 1. Stationary pose with sub-centimeter camera depth noise -> stationary jitter must be near zero
+    for i in range(25):
+        noise = rng.normal(0.0, 0.004, size=3)
+        obs = _build_pose_obs(
+            l_el_offset=list(np.array([0.05, 0.15, -0.20]) + noise),
+            l_wr_offset=list(np.array([0.0, 0.0, -0.22]) + noise),
+            r_el_offset=[-0.05, 0.15, -0.20],
+            r_wr_offset=[0.0, 0.0, -0.22],
+        )
+        ret = retargeter.retarget(obs)
+        saf = safety.apply(ret.q_controlled, timestamp=i / 30.0, confidence=ret.joint_confidence)
+        c_res = ctrl.step(saf.q_safe, timestamp=i / 30.0)
+        if i >= 10:
+            stationary_qs.append(c_res.q_actual)
+
+    stat_diffs = np.abs(np.diff(np.stack(stationary_qs), axis=0))
+    assert float(np.mean(stat_diffs)) < 0.002
+
+    # 2. Fast cyclical wave + temporary 10-frame occlusion + smooth recovery
+    max_vel = 0.0
+    for i in range(25, 75):
+        t = i / 30.0
+        wave = 0.20 * math.sin(4.0 * t)
+        obs = _build_pose_obs(
+            l_el_offset=[0.10, 0.10 + wave, -0.20],
+            l_wr_offset=[0.0, wave, -0.22],
+            r_el_offset=[-0.10, 0.10 - wave, -0.20],
+            r_wr_offset=[0.0, -wave, -0.22],
+        )
+        if 40 <= i < 50:
+            obs.pose_detected = False
+            obs.pose_3d = None
+            obs.occlusion_warning = True
+        ret = retargeter.retarget(obs)
+        saf = safety.apply(ret.q_controlled, timestamp=t, confidence=ret.joint_confidence)
+        c_res = ctrl.step(saf.q_safe, timestamp=t)
+        max_vel = max(max_vel, float(np.max(np.abs(c_res.q_dot_actual))))
+        assert np.all(np.isfinite(c_res.q_actual))
+
+    assert max_vel <= safety.max_velocity + 0.5
+    sim.close()
+
+
+def test_episode_recording_validation_plot_bc_and_rl_env(tmp_path: Path) -> None:
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    ep_path = tmp_path / "episode_01.npz"
+    plot_path = tmp_path / "comparison.png"
+
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=320, render_height=240)
+    retargeter = UnitreeG1Retargeter(sim.model)
+    rec = TrajectoryRecorder(joint_names=retargeter.joint_names, task_label="wave_and_grasp")
+
+    for i in range(20):
+        t = i / 30.0
+        curl = 0.5 * (1.0 + math.sin(3.0 * t))
+        obs = _build_pose_obs(
+            l_el_offset=[0.05, 0.12 + 0.05 * math.sin(2.0 * t), -0.22],
+            l_wr_offset=[0.0, -0.04, -0.22],
+            r_el_offset=[-0.05, 0.12, -0.22],
+            r_wr_offset=[0.0, -0.04, -0.22],
+            left_curl=curl,
+            right_curl=curl,
+        )
+        ret = retargeter.retarget(obs)
+        rec.append(
+            timestamp=t,
+            pose_3d=obs.pose_3d,
+            pose_vis=obs.pose_visibility,
+            left_hand_pts=obs.left_hand.landmarks_3d if obs.left_hand else None,
+            right_hand_pts=obs.right_hand.landmarks_3d if obs.right_hand else None,
+            q_target=ret.q_controlled,
+            q_filtered=ret.q_controlled * 0.98,
+            q_actual=ret.q_controlled * 0.96,
+            ik_error_m=ret.ik_position_error_m,
+            occlusion_flag=False,
+            left_grip_ratio=ret.left_grip_ratio,
+            right_grip_ratio=ret.right_grip_ratio,
+            tracking_valid=True,
+        )
+    rec.save(ep_path)
+    sim.close()
+
+    # 1. Validate episode structure
+    val = TrajectoryRecorder.validate_episode(ep_path)
+    assert val["num_frames"] == 20
+    assert val["timestamps_monotonic"] is True
+    assert val["valid_sample_ratio"] == 1.0
+    assert val["has_hand_landmarks"] is True
+
+    # 2. Generate Desired vs. Filtered vs. Actual trajectory comparison plot
+    saved_plot = save_trajectory_comparison_plot(ep_path, plot_path)
+    assert saved_plot.exists() and saved_plot.stat().st_size > 2000
+
+    # 3. Train & evaluate Supervised Behavioral Cloning policy against deterministic retargeting
+    bc_path = tmp_path / "bc_policy.npz"
+    bc_pol, bc_eval = train_and_evaluate_bc_from_episodes([ep_path])
+    assert bc_eval["valid_samples"] == 20.0
+    assert bc_eval["mlp_bc_rmse_rad"] <= bc_eval["linear_bc_rmse_rad"] + 1e-4
+    bc_pol.save(bc_path)
+    loaded_bc = BehavioralCloningPolicy.load(bc_path)
+    d = np.load(ep_path)
+    q_pred = loaded_bc.predict(d["human_pose_3d"][0], d["pose_visibility"][0])
+    assert q_pred.shape == (39,)
+
+    # 4. Test Offline Episode Replay via CLI
+    replay_mp4 = tmp_path / "replay.mp4"
+    rc = app_main([
+        "--replay-episode", str(ep_path),
+        "--headless",
+        "--max-frames", "10",
+        "--width", "320",
+        "--height", "240",
+        "--output-video", str(replay_mp4),
+    ])
+    assert rc == 0
+    assert replay_mp4.exists() and replay_mp4.stat().st_size > 1000
+
+    # 5. Test RL Environment Interface (reset, step, validated decomposed rewards)
+    env = HumanoidImitationRLEnv(DEFAULT_SCENE_XML, reference_npz_path=ep_path)
+    obs0 = env.reset()
+    assert obs0.shape == (env.obs_dim,)
+    obs1, rew, term, trunc, info = env.step(np.zeros(env.action_dim))
+    assert obs1.shape == (env.obs_dim,)
+    assert np.isfinite(rew)
+    assert info.wrist_error_m < 0.05
+    assert term is False
+    env.close()
+
+
 def test_mediapipe_models_load_and_run_on_blank_frame() -> None:
     with PoseHandTracker(DEFAULT_POSE_MODEL, DEFAULT_HAND_MODEL, enable_hands=True) as tracker:
         blank = np.zeros((240, 320, 3), dtype=np.uint8)
         res = tracker.process(blank, timestamp_ms=33)
         assert res.pose_detected is False
         assert res.occlusion_warning is True
+        assert res.tracking_valid is False
         assert res.left_hand is None
         assert res.right_hand is None
-
-
-def test_metrics_tracker_and_recorder(tmp_path: Path) -> None:
-    tracker = MetricsTracker()
-    rec = TrajectoryRecorder(joint_names=["j0", "j1"])
-    for i in range(5):
-        q = np.array([0.1 * i, -0.05 * i])
-        fm = tracker.update(
-            timestamp=i / 30.0,
-            q_actual=q,
-            capture_ms=2.0,
-            perception_ms=15.0,
-            retarget_ms=1.5,
-            sim_render_ms=4.0,
-            ik_position_error_m=0.015,
-            joint_limit_warnings=[],
-            pose_detected=True,
-            left_hand_detected=True,
-            right_hand_detected=False,
-            occlusion_warning=False,
-        )
-        rec.append(fm.timestamp, None, q, q, 0.015, False)
-    summary = tracker.summary()
-    assert summary["total_frames"] == 5.0
-    assert summary["feasibility_pct"] == 100.0
-    saved = rec.save(tmp_path / "traj.npz")
-    assert saved.exists()

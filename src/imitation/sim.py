@@ -1,8 +1,8 @@
-"""MuJoCo humanoid simulation with welded/locked standing base, 5-finger impedance force sensing, and binocular head vision."""
+"""MuJoCo humanoid simulation with welded standing base, real MuJoCo contact inspection, and separated grasp indicators."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import cv2
 import mujoco
@@ -39,20 +39,37 @@ CAMERA_PRESETS: dict[str, dict[str, object]] = {
 
 @dataclass
 class HandForceTelemetry:
-    """5-finger grip aperture, per-finger force (N), and total grip force (N) for both hands."""
+    """Strictly separates kinematic grip closure indicators, virtual impedance proxies, and real MuJoCo contact forces.
+
+    - `left_grip_ratio` / `right_grip_ratio`: Kinematic finger closure indicator in [0=open, 1=closed].
+    - `left_opposing_thumb` / `right_opposing_thumb`: True when thumb and at least one finger are in opposition.
+    - `left_impedance_force_proxy_n` / `right_impedance_force_proxy_n`: Unvalidated kinematic spring-tendon proxy (N).
+    - `left_simulated_contact_force_n` / `right_simulated_contact_force_n`: Real MuJoCo `mj_contactForce` normal forces (N).
+    - `left_grasp_stable` / `right_grasp_stable`: True when opposing thumb + fingers hold consistent closure/contact without slip.
+    - `num_active_contacts`: Total active MuJoCo collision contacts (`data.ncon`).
+    """
 
     left_grip_ratio: float
     right_grip_ratio: float
-    left_finger_forces_n: np.ndarray  # (5,) [thumb, index, middle, ring, pinky] in Newtons
-    right_finger_forces_n: np.ndarray  # (5,) [thumb, index, middle, ring, pinky] in Newtons
-    left_total_force_n: float
-    right_total_force_n: float
+    left_finger_forces_n: np.ndarray  # (5,) virtual impedance proxy per finger [thumb..pinky]
+    right_finger_forces_n: np.ndarray  # (5,) virtual impedance proxy per finger [thumb..pinky]
+    left_total_force_n: float  # Alias for impedance proxy total (backward compatibility)
+    right_total_force_n: float  # Alias for impedance proxy total (backward compatibility)
+    left_simulated_contact_force_n: float = 0.0  # Real MuJoCo contact force (0.0 when no object contact)
+    right_simulated_contact_force_n: float = 0.0
+    left_opposing_thumb: bool = False
+    right_opposing_thumb: bool = False
+    left_grasp_stable: bool = False
+    right_grasp_stable: bool = False
+    left_slip_detected: bool = False
+    right_slip_detected: bool = False
+    num_active_contacts: int = 0
+    self_collision_count: int = 0
 
 
 class UnitreeG1Simulator:
-    """Manages MuJoCo humanoid state with rock-solid Option A standing base and 5-finger grip force sensing."""
+    """Manages MuJoCo humanoid state with welded Option A standing base, collision detection, and honest grasp telemetry."""
 
-    # Effective finger tendon/PD stiffness (N/rad at fingertip lever arm r=0.065m, max ~18N per finger, ~65N full fist)
     FINGER_STIFFNESS_N: np.ndarray = np.array([15.0, 14.0, 14.5, 12.0, 10.0], dtype=np.float64)
 
     def __init__(
@@ -72,11 +89,10 @@ class UnitreeG1Simulator:
         self.render_width = int(render_width)
         self.render_height = int(render_height)
 
-        # Render internally at 75% resolution and upscale for ~2x faster CPU/EGL offscreen rendering
         self._internal_w = max(int(round(self.render_width * 0.75)), 160)
         self._internal_h = max(int(round(self.render_height * 0.75)), 120)
 
-        # Option A Standing Base: Lock pelvis & legs to standing keyframe so the robot stands 100% stable forever
+        # Option A Welded Standing Base
         self._base_qpos = np.zeros(self.model.nq, dtype=np.float64)
         if self.model.nkey > 0:
             mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
@@ -87,16 +103,24 @@ class UnitreeG1Simulator:
 
         self.data.qpos[:] = self._base_qpos
 
-        # Map controlled joint names to MuJoCo actuator IDs for PD torque/force calculation
-        self._joint_id_to_actuator_id: dict[int, int] = {}
-        for act_id in range(self.model.nu):
-            jnt_id = int(self.model.actuator_trnid[act_id, 0])
-            self._joint_id_to_actuator_id[jnt_id] = act_id
+        # Precompute body sets for left hand and right hand to attribute real MuJoCo contacts
+        self._left_hand_body_ids: set[int] = set()
+        self._right_hand_body_ids: set[int] = set()
+        for bid in range(self.model.nbody):
+            bname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
+            if "left_hand" in bname or "left_wrist" in bname:
+                self._left_hand_body_ids.add(bid)
+            elif "right_hand" in bname or "right_wrist" in bname:
+                self._right_hand_body_ids.add(bid)
 
-        # Binocular egocentric camera IDs
         self._ego_left_cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "ego_left_cam")
         self._ego_right_cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "ego_right_cam")
         self.has_binocular_cameras = self._ego_left_cam_id >= 0 and self._ego_right_cam_id >= 0
+
+        self._prev_l_grip = 0.0
+        self._prev_r_grip = 0.0
+        self._l_stable_frames = 0
+        self._r_stable_frames = 0
 
         self.last_force_telemetry = HandForceTelemetry(
             left_grip_ratio=0.0,
@@ -140,31 +164,51 @@ class UnitreeG1Simulator:
         self.set_camera_preset(name)
         return name
 
+    def _query_mujoco_contacts(self) -> tuple[float, float, int, int]:
+        """Inspects real MuJoCo collision contacts (`data.ncon`) and solver contact forces (`mj_contactForce`)."""
+        l_contact_n = 0.0
+        r_contact_n = 0.0
+        self_collisions = 0
+        c_force = np.zeros(6, dtype=np.float64)
+
+        for i in range(int(self.data.ncon)):
+            con = self.data.contact[i]
+            b1 = int(self.model.geom_bodyid[con.geom1])
+            b2 = int(self.model.geom_bodyid[con.geom2])
+            if b1 > 0 and b2 > 0:
+                self_collisions += 1
+
+            mujoco.mj_contactForce(self.model, self.data, i, c_force)
+            normal_force = float(abs(c_force[0]))
+            # If kinematics-only mode is active (efc_force not stepped), estimate contact penalty from penetration depth
+            if normal_force < 1e-6 and con.dist < 0.0:
+                normal_force = float(min(-con.dist * 500.0, 50.0))
+
+            if b1 in self._left_hand_body_ids or b2 in self._left_hand_body_ids:
+                l_contact_n += normal_force
+            if b1 in self._right_hand_body_ids or b2 in self._right_hand_body_ids:
+                r_contact_n += normal_force
+
+        return l_contact_n, r_contact_n, int(self.data.ncon), self_collisions
+
     def _compute_hand_grip_forces(
         self,
         q_values: np.ndarray,
         left_grip_ratio: float,
         right_grip_ratio: float,
     ) -> HandForceTelemetry:
-        """Computes 5-finger impedance squeeze force (in Newtons) from finger flexion & MuJoCo contact forces.
-
-        In our 39-DoF controlled vector:
-          - Left hand 11 joints are indices 10..20:
-            [thumb_0, thumb_1, thumb_2, index_0, index_1, middle_0, middle_1, ring_0, ring_1, pinky_0, pinky_1]
-          - Right hand 11 joints are indices 28..38:
-            [thumb_0, thumb_1, thumb_2, index_0, index_1, middle_0, middle_1, ring_0, ring_1, pinky_0, pinky_1]
-        When fingers curl beyond the contact threshold (closure > 0.25), the virtual object impedance model
-        plus any active MuJoCo geom contact forces produce realistic per-finger squeeze forces in Newtons.
-        """
+        """Computes clearly separated kinematic grip closure, opposing-thumb stability, and MuJoCo contact telemetry."""
         if len(q_values) >= 39:
             l_h = np.abs(q_values[10:21])
             r_h = np.abs(q_values[28:39])
-            # Only count thumb force when at least one opposing finger (index/middle) is also curling
-            finger_oppose = float(np.clip(np.max(l_h[3:7]) / 0.65, 0.0, 1.0))
-            r_finger_oppose = float(np.clip(np.max(r_h[3:7]) / 0.65, 0.0, 1.0))
+            l_oppose = float(np.clip(np.max(l_h[3:7]) / 0.65, 0.0, 1.0))
+            r_oppose = float(np.clip(np.max(r_h[3:7]) / 0.65, 0.0, 1.0))
+            l_thumb_active = bool(l_h[2] > 0.35 and np.max(l_h[3:7]) > 0.45)
+            r_thumb_active = bool(r_h[2] > 0.35 and np.max(r_h[3:7]) > 0.45)
+
             l_curls = np.array(
                 [
-                    (l_h[2] / 1.55) * finger_oppose,
+                    (l_h[2] / 1.55) * l_oppose,
                     np.mean(l_h[3:5]) / 1.55,
                     np.mean(l_h[5:7]) / 1.55,
                     np.mean(l_h[7:9]) / 1.55,
@@ -174,7 +218,7 @@ class UnitreeG1Simulator:
             )
             r_curls = np.array(
                 [
-                    (r_h[2] / 1.55) * r_finger_oppose,
+                    (r_h[2] / 1.55) * r_oppose,
                     np.mean(r_h[3:5]) / 1.55,
                     np.mean(r_h[5:7]) / 1.55,
                     np.mean(r_h[7:9]) / 1.55,
@@ -185,25 +229,59 @@ class UnitreeG1Simulator:
         else:
             l_curls = np.full(5, left_grip_ratio, dtype=np.float64)
             r_curls = np.full(5, right_grip_ratio, dtype=np.float64)
+            l_thumb_active = left_grip_ratio > 0.4
+            r_thumb_active = right_grip_ratio > 0.4
 
-        # Impedance force curve: zero force when hand is open (< 0.22 curl), quadratic spring-tendon ramp up to ~65 N total
         l_penetration = np.clip((l_curls - 0.22) / 0.78, 0.0, 1.0)
         r_penetration = np.clip((r_curls - 0.22) / 0.78, 0.0, 1.0)
 
-        l_forces = self.FINGER_STIFFNESS_N * (l_penetration ** 1.35)
-        r_forces = self.FINGER_STIFFNESS_N * (r_penetration ** 1.35)
+        l_proxy_forces = self.FINGER_STIFFNESS_N * (l_penetration ** 1.35)
+        r_proxy_forces = self.FINGER_STIFFNESS_N * (r_penetration ** 1.35)
 
         l_eff_grip = float(np.clip(max(left_grip_ratio, float(np.mean(l_curls))), 0.0, 1.0))
         r_eff_grip = float(np.clip(max(right_grip_ratio, float(np.mean(r_curls))), 0.0, 1.0))
 
+        # Slip & grasp stability detection
+        l_slip = bool(self._prev_l_grip > 0.55 and (self._prev_l_grip - l_eff_grip) > 0.12)
+        r_slip = bool(self._prev_r_grip > 0.55 and (self._prev_r_grip - r_eff_grip) > 0.12)
+
+        if l_thumb_active and l_eff_grip >= 0.45 and not l_slip:
+            self._l_stable_frames += 1
+        else:
+            self._l_stable_frames = 0
+
+        if r_thumb_active and r_eff_grip >= 0.45 and not r_slip:
+            self._r_stable_frames += 1
+        else:
+            self._r_stable_frames = 0
+
+        self._prev_l_grip = l_eff_grip
+        self._prev_r_grip = r_eff_grip
+
+        l_sim_con, r_sim_con, ncon, self_col = self._query_mujoco_contacts()
+
         return HandForceTelemetry(
             left_grip_ratio=l_eff_grip,
             right_grip_ratio=r_eff_grip,
-            left_finger_forces_n=l_forces,
-            right_finger_forces_n=r_forces,
-            left_total_force_n=float(np.sum(l_forces)),
-            right_total_force_n=float(np.sum(r_forces)),
+            left_finger_forces_n=l_proxy_forces,
+            right_finger_forces_n=r_proxy_forces,
+            left_total_force_n=float(np.sum(l_proxy_forces)),
+            right_total_force_n=float(np.sum(r_proxy_forces)),
+            left_simulated_contact_force_n=l_sim_con,
+            right_simulated_contact_force_n=r_sim_con,
+            left_opposing_thumb=l_thumb_active,
+            right_opposing_thumb=r_thumb_active,
+            left_grasp_stable=self._l_stable_frames >= 3,
+            right_grasp_stable=self._r_stable_frames >= 3,
+            left_slip_detected=l_slip,
+            right_slip_detected=r_slip,
+            num_active_contacts=ncon,
+            self_collision_count=self_col,
         )
+
+    def get_controlled_qpos(self, qpos_indices: np.ndarray) -> np.ndarray:
+        """Returns the actual robot joint positions currently in MuJoCo `data.qpos`."""
+        return self.data.qpos[qpos_indices].copy()
 
     def apply_controlled_joints(
         self,
@@ -218,13 +296,21 @@ class UnitreeG1Simulator:
         right_grip_ratio: float = 0.0,
         dt: float = 1.0 / 30.0,
     ) -> HandForceTelemetry:
-        """Applies safety-filtered joint targets to the welded standing base and computes 5-finger grip forces."""
+        """Applies controller joint positions to the welded standing base, runs collision detection, and updates telemetry."""
         self.data.qpos[:] = self._base_qpos
         self.data.qpos[qpos_indices] = q_values
         self.data.qvel[:] = 0.0
+        # Populate actuator ctrl array to keep MuJoCo actuator targets synchronized with q_values
+        for idx, q_val in zip(qpos_indices, q_values):
+            # In g1_with_revo_hands.xml, freejoint takes 7 qpos slots, so joint qpos_adr - 7 maps to dof/actuator
+            act_idx = int(idx) - 7
+            if 0 <= act_idx < self.model.nu:
+                self.data.ctrl[act_idx] = float(q_val)
+
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_comPos(self.model, self.data)
         mujoco.mj_camlight(self.model, self.data)
+        mujoco.mj_collision(self.model, self.data)
 
         self.last_force_telemetry = self._compute_hand_grip_forces(
             q_values,

@@ -1,4 +1,9 @@
-"""Real-Time Synchronous HumanPlus Whole-Body (51-DoF + Revo 5-Finger) Mimicking Application."""
+"""Real-Time Human-to-Humanoid Synchronous Imitation Pipeline.
+
+Clean modular pipeline:
+  Human Perception -> State & Uncertainty Estimation -> Task-Space Retargeting ->
+  Soft-Deadband Trajectory Generation -> Closed-Loop PD Control -> MuJoCo Execution & Episode Recording.
+"""
 
 from __future__ import annotations
 
@@ -11,9 +16,11 @@ import time
 import cv2
 import numpy as np
 
+from imitation.controller import JointPDController
 from imitation.filters import JointSafetyFilter
-from imitation.metrics import MetricsTracker, TrajectoryRecorder
-from imitation.perception import PoseHandTracker
+from imitation.imitation_learning import BehavioralCloningPolicy, train_and_evaluate_bc_from_episodes
+from imitation.metrics import MetricsTracker, TrajectoryRecorder, save_trajectory_comparison_plot
+from imitation.perception import HandObservation, PerceptionResult, PoseHandTracker
 from imitation.retargeting import UnitreeG1Retargeter
 from imitation.sim import CAMERA_PRESETS, UnitreeG1Simulator
 from imitation.visualization import compose_side_by_side, draw_skeleton_overlay
@@ -26,44 +33,65 @@ DEFAULT_HAND_MODEL = PROJECT_ROOT / "assets" / "models" / "hand_landmarker.task"
 
 
 class _LatestCameraReader:
-    """Continuously drains a live webcam or IP stream in a background thread for zero buffer lag."""
+    """Continuously drains a live webcam or IP stream using a new-frame Event to prevent duplicate-frame spin-waiting."""
 
     def __init__(self, cap: cv2.VideoCapture) -> None:
         self._cap = cap
         self._lock = threading.Lock()
+        self._new_frame_event = threading.Event()
         self._frame: np.ndarray | None = None
+        self._timestamp: float = time.perf_counter()
+        self._frame_seq: int = 0
         self._ok = False
         self._stopped = False
+
         ok, frame = self._cap.read()
         if ok:
             self._ok = True
             self._frame = frame
+            self._timestamp = time.perf_counter()
+            self._frame_seq = 1
+            self._new_frame_event.set()
+
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
     def _loop(self) -> None:
         while not self._stopped:
             ok, frame = self._cap.read()
+            now = time.perf_counter()
             with self._lock:
                 self._ok = ok
                 if ok:
                     self._frame = frame
+                    self._timestamp = now
+                    self._frame_seq += 1
+                    self._new_frame_event.set()
             if not ok:
+                self._new_frame_event.set()
                 break
 
-    def read(self) -> tuple[bool, np.ndarray | None]:
+    def read(self, timeout: float = 0.25) -> tuple[bool, np.ndarray | None, float]:
+        """Waits for the next distinct camera frame (up to `timeout` seconds) and returns (ok, frame, capture_time)."""
+        self._new_frame_event.wait(timeout=timeout)
         with self._lock:
-            return self._ok, (None if self._frame is None else self._frame.copy())
+            self._new_frame_event.clear()
+            return (
+                self._ok,
+                (None if self._frame is None else self._frame.copy()),
+                self._timestamp,
+            )
 
     def release(self) -> None:
         self._stopped = True
+        self._new_frame_event.set()
         self._thread.join(timeout=0.5)
         self._cap.release()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Real-time synchronous 51-DoF Whole-Body + Revo 5-Finger Humanoid Mimicking."
+        description="Real-Time Human-to-Humanoid Synchronous Imitation Pipeline (Revo 5-Finger)."
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -78,6 +106,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to an input video file or phone IP camera stream URL (e.g. http://192.168.1.5:8080/video).",
     )
+    source.add_argument(
+        "--replay-episode",
+        type=Path,
+        default=None,
+        help="Offline replay of a recorded `.npz` episode file through retargeter, controller, and MuJoCo.",
+    )
     parser.add_argument(
         "--scene-xml",
         type=Path,
@@ -90,8 +124,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hand-stride",
         type=int,
-        default=3,
-        help="Run hand landmark detection every Nth frame (default: 3).",
+        default=2,
+        help="Run hand landmark detection every Nth frame (default: 2).",
     )
     parser.add_argument(
         "--no-mirror-robot",
@@ -123,7 +157,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--save-trajectory",
         type=Path,
         default=None,
-        help="Optional path to save synchronized `.npz` human/robot trajectory dataset.",
+        help="Optional path to save synchronized `.npz` episode dataset.",
+    )
+    parser.add_argument(
+        "--plot-trajectory",
+        type=Path,
+        default=None,
+        help="Optional path to save a 4-panel PNG plot comparing Desired vs. Filtered vs. Actual joint trajectories.",
+    )
+    parser.add_argument(
+        "--train-bc",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Train and evaluate a supervised Behavioral Cloning policy from one or more `.npz` episode files.",
+    )
+    parser.add_argument(
+        "--bc-policy",
+        type=Path,
+        default=None,
+        help="Path to save/load a BehavioralCloningPolicy `.npz` model.",
     )
     parser.add_argument(
         "--ego-pip",
@@ -148,30 +201,6 @@ def main(argv: list[str] | None = None) -> int:
     elif "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "egl"
 
-    src = args.video if args.video is not None else args.camera
-    is_live_stream = args.video is None or str(args.video).startswith(
-        ("http://", "https://", "rtsp://")
-    ) or (isinstance(src, str) and src.startswith("/dev/video"))
-    cap = cv2.VideoCapture(src)
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open webcam or video source: {src}")
-
-    live_reader: _LatestCameraReader | None = None
-    if is_live_stream:
-        if args.video is None:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        live_reader = _LatestCameraReader(cap)
-
-    tracker = PoseHandTracker(
-        args.pose_model,
-        args.hand_model,
-        enable_hands=not args.no_hands,
-        hand_stride=args.hand_stride,
-    )
-
     sim = UnitreeG1Simulator(
         args.scene_xml,
         render_width=args.width,
@@ -180,28 +209,102 @@ def main(argv: list[str] | None = None) -> int:
     )
     retargeter = UnitreeG1Retargeter(
         sim.model,
-        ik_iterations=10,
+        ik_iterations=12,
         mirror_robot=not args.no_mirror_robot,
     )
+
+    if args.train_bc:
+        out_bc = args.bc_policy or (PROJECT_ROOT / "outputs" / "bc_policy.npz")
+        bc_pol, bc_report = train_and_evaluate_bc_from_episodes(
+            args.train_bc,
+            lower_limits=retargeter.lower_limits,
+            upper_limits=retargeter.upper_limits,
+        )
+        saved_bc = bc_pol.save(out_bc)
+        print(
+            f"[Behavioral Cloning Policy Trained] {saved_bc} | "
+            f"valid_samples={int(bc_report['valid_samples'])} | "
+            f"linear_rmse={bc_report['linear_bc_rmse_rad']:.4f} rad | "
+            f"mlp_rmse={bc_report['mlp_bc_rmse_rad']:.4f} rad | "
+            f"det_ik_vs_filtered_rmse={bc_report['deterministic_ik_vs_filtered_rmse_rad']:.4f} rad"
+        )
+        if args.video is None and args.replay_episode is None:
+            sim.close()
+            return 0
+
+    active_bc: BehavioralCloningPolicy | None = None
+    if args.bc_policy is not None and args.bc_policy.exists():
+        active_bc = BehavioralCloningPolicy.load(args.bc_policy)
+
     safety = JointSafetyFilter(
         joint_names=retargeter.joint_names,
         lower_limits=retargeter.lower_limits,
         upper_limits=retargeter.upper_limits,
     )
-    safety.reset(retargeter.neutral_controlled_q())
+    init_q = retargeter.neutral_controlled_q()
+    safety.reset(init_q)
+
+    controller = JointPDController(
+        joint_names=retargeter.joint_names,
+        lower_limits=retargeter.lower_limits,
+        upper_limits=retargeter.upper_limits,
+        natural_freq_hz=15.0,
+    )
+    controller.reset(init_q)
     metrics_tracker = MetricsTracker(window_size=60)
+
+    cap: cv2.VideoCapture | None = None
+    live_reader: _LatestCameraReader | None = None
+    tracker: PoseHandTracker | None = None
+    video_fps: float = 30.0
+    is_live_stream = False
+    replay_data: dict[str, np.ndarray] | None = None
+
+    if args.replay_episode is not None:
+        if not args.replay_episode.exists():
+            sim.close()
+            raise FileNotFoundError(f"Replay episode file not found: {args.replay_episode}")
+        replay_data = dict(np.load(args.replay_episode, allow_pickle=False))
+    else:
+        src = args.video if args.video is not None else args.camera
+        is_live_stream = args.video is None or str(args.video).startswith(
+            ("http://", "https://", "rtsp://")
+        ) or (isinstance(src, str) and src.startswith("/dev/video"))
+        cap = cv2.VideoCapture(src)
+        if not cap.isOpened():
+            sim.close()
+            raise RuntimeError(f"Could not open webcam or video source: {src}")
+
+        if is_live_stream:
+            if args.video is None:
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            live_reader = _LatestCameraReader(cap)
+        else:
+            fps_prop = float(cap.get(cv2.CAP_PROP_FPS))
+            video_fps = fps_prop if 5.0 <= fps_prop <= 240.0 else 30.0
+
+        tracker = PoseHandTracker(
+            args.pose_model,
+            args.hand_model,
+            enable_hands=not args.no_hands,
+            hand_stride=args.hand_stride,
+        )
 
     recorder: TrajectoryRecorder | None = (
         TrajectoryRecorder(joint_names=retargeter.joint_names)
-        if args.save_trajectory is not None
+        if (args.save_trajectory is not None or args.plot_trajectory is not None)
         else None
     )
     is_recording = recorder is not None
     video_writer: cv2.VideoWriter | None = None
 
-    window_name = "Real-Time Synchronous Humanoid Mimicking (51-DoF + Revo 5-Finger)"
+    window_name = "Real-Time Synchronous Humanoid Mimicking (Revo 5-Finger)"
     frame_idx = 0
     t_start = time.perf_counter()
+    prev_timestamp = -1e-3
     cached_stereo_ego: tuple[np.ndarray, np.ndarray] | None = None
 
     try:
@@ -210,29 +313,109 @@ def main(argv: list[str] | None = None) -> int:
                 break
 
             t0 = time.perf_counter()
-            if live_reader is not None:
-                ok, raw_frame = live_reader.read()
+            if replay_data is not None:
+                n_rep = len(replay_data["timestamps"])
+                if frame_idx >= n_rep:
+                    break
+                timestamp = float(replay_data["timestamps"][frame_idx])
+                p3d = replay_data["human_pose_3d"][frame_idx].astype(np.float64)
+                pvis = (
+                    replay_data["pose_visibility"][frame_idx].astype(np.float64)
+                    if "pose_visibility" in replay_data
+                    else np.ones(33, dtype=np.float64)
+                )
+                lh_obs = None
+                if "left_hand_3d" in replay_data and np.all(np.isfinite(replay_data["left_hand_3d"][frame_idx])):
+                    lh_obs = HandObservation(
+                        handedness="left",
+                        landmarks_2d=np.zeros((21, 3)),
+                        landmarks_3d=replay_data["left_hand_3d"][frame_idx].astype(np.float64),
+                        score=0.95,
+                        timestamp=timestamp,
+                    )
+                rh_obs = None
+                if "right_hand_3d" in replay_data and np.all(np.isfinite(replay_data["right_hand_3d"][frame_idx])):
+                    rh_obs = HandObservation(
+                        handedness="right",
+                        landmarks_2d=np.zeros((21, 3)),
+                        landmarks_3d=replay_data["right_hand_3d"][frame_idx].astype(np.float64),
+                        score=0.95,
+                        timestamp=timestamp,
+                    )
+                pose_ok = bool(np.all(np.isfinite(p3d)))
+                obs = PerceptionResult(
+                    pose_detected=pose_ok,
+                    pose_2d=None,
+                    pose_3d=p3d if pose_ok else None,
+                    pose_visibility=pvis,
+                    left_hand=lh_obs,
+                    right_hand=rh_obs,
+                    occlusion_warning=bool(replay_data["occlusion_flag"][frame_idx]),
+                    timestamp=timestamp,
+                    tracking_valid=pose_ok,
+                )
+                frame_bgr = np.full((args.height, args.width, 3), (28, 32, 40), dtype=np.uint8)
+                cv2.putText(
+                    frame_bgr,
+                    f"OFFLINE EPISODE REPLAY (Frame {frame_idx + 1}/{n_rep})",
+                    (18, args.height // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.60,
+                    (120, 225, 180),
+                    2,
+                    cv2.LINE_AA,
+                )
+                t_cap = time.perf_counter()
+                t_perc = t_cap
             else:
-                ok, raw_frame = cap.read()
-            if not ok or raw_frame is None:
-                break
-            mirrored = args.video is None
-            frame_bgr = cv2.flip(raw_frame, 1) if mirrored else raw_frame
-            t_cap = time.perf_counter()
+                assert cap is not None and tracker is not None
+                if live_reader is not None:
+                    ok, raw_frame, cap_time = live_reader.read()
+                    timestamp = max(cap_time - t_start, prev_timestamp + 1e-3)
+                else:
+                    ok, raw_frame = cap.read()
+                    # Use true video frame timestamp (frame_idx / video_fps) instead of CPU processing wall-clock!
+                    pos_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+                    if pos_msec > 0.0 and (pos_msec / 1000.0) > prev_timestamp:
+                        timestamp = pos_msec / 1000.0
+                    else:
+                        timestamp = frame_idx / video_fps
+                if not ok or raw_frame is None:
+                    break
+                prev_timestamp = timestamp
+                mirrored = is_live_stream and args.video is None
+                frame_bgr = cv2.flip(raw_frame, 1) if mirrored else raw_frame
+                t_cap = time.perf_counter()
 
-            timestamp = t_cap - t_start
-            obs = tracker.process(frame_bgr, timestamp_ms=int(timestamp * 1000.0), mirrored=mirrored)
-            t_perc = time.perf_counter()
+                obs = tracker.process(frame_bgr, timestamp_ms=int(timestamp * 1000.0), mirrored=mirrored)
+                t_perc = time.perf_counter()
 
-            # Synchronous 51-DoF whole-body retargeting + anti-vibration safety filter
+            # Stage 1: Task-Space Retargeting (or Supervised Behavioral Cloning Policy if active)
             retarget_res = retargeter.retarget(obs)
-            safety_rep = safety.apply(retarget_res.q_controlled, timestamp=timestamp)
+            if active_bc is not None and obs.pose_3d is not None:
+                lh_pts = obs.left_hand.landmarks_3d if obs.left_hand is not None else None
+                rh_pts = obs.right_hand.landmarks_3d if obs.right_hand is not None else None
+                prev_q = controller._q_actual if controller._q_actual is not None else init_q
+                q_desired = active_bc.predict(obs.pose_3d, obs.pose_visibility, lh_pts, rh_pts, prev_q)
+            else:
+                q_desired = retarget_res.q_controlled
             t_ret = time.perf_counter()
 
-            # Apply to welded standing humanoid, compute 5-finger grip force telemetry, and render
+            # Stage 2: Soft-Deadband Trajectory Generation & Safety Filter
+            safety_rep = safety.apply(
+                q_desired,
+                timestamp=timestamp,
+                confidence=retarget_res.joint_confidence,
+            )
+
+            # Stage 3: Closed-Loop Analytical Critically-Damped PD Controller
+            ctrl_res = controller.step(safety_rep.q_safe, timestamp=timestamp)
+            t_ctrl = time.perf_counter()
+
+            # Stage 4: MuJoCo Execution, Collision Check, and Render
             force_tel = sim.apply_controlled_joints(
                 retargeter.qpos_indices,
-                safety_rep.q_safe,
+                ctrl_res.q_actual,
                 lower_body_qpos_indices=retargeter.lower_body_qpos_indices,
                 lower_body_q_values=retarget_res.q_lower_body,
                 pelvis_z_offset=retarget_res.pelvis_z_offset,
@@ -245,37 +428,59 @@ def main(argv: list[str] | None = None) -> int:
                 cached_stereo_ego = sim.render_binocular_ego_bgr()
             t_sim = time.perf_counter()
 
+            mean_conf = (
+                float(np.mean(obs.pose_visibility))
+                if obs.pose_visibility is not None
+                else 0.0
+            )
             frame_metrics = metrics_tracker.update(
                 timestamp=timestamp,
-                q_actual=safety_rep.q_safe,
+                q_actual=ctrl_res.q_actual,
+                q_desired=q_desired,
+                q_filtered=safety_rep.q_safe,
                 capture_ms=(t_cap - t0) * 1000.0,
                 perception_ms=(t_perc - t_cap) * 1000.0,
                 retarget_ms=(t_ret - t_perc) * 1000.0,
-                sim_render_ms=(t_sim - t_ret) * 1000.0,
+                control_ms=(t_ctrl - t_ret) * 1000.0,
+                sim_render_ms=(t_sim - t_ctrl) * 1000.0,
                 ik_position_error_m=retarget_res.ik_position_error_m,
+                ik_orientation_error_rad=retarget_res.ik_orientation_error_rad,
                 joint_limit_warnings=safety_rep.clipped_joint_names,
+                controller_saturation_ratio=ctrl_res.saturation_ratio,
                 pose_detected=obs.pose_detected,
                 left_hand_detected=obs.left_hand is not None,
                 right_hand_detected=obs.right_hand is not None,
+                mean_landmark_confidence=mean_conf,
                 occlusion_warning=obs.occlusion_warning,
+                collision_count=force_tel.self_collision_count,
                 left_grip_ratio=force_tel.left_grip_ratio,
                 right_grip_ratio=force_tel.right_grip_ratio,
                 left_force_n=force_tel.left_total_force_n,
                 right_force_n=force_tel.right_total_force_n,
+                left_sim_contact_n=force_tel.left_simulated_contact_force_n,
+                right_sim_contact_n=force_tel.right_simulated_contact_force_n,
             )
 
             if is_recording and recorder is not None:
                 recorder.append(
                     timestamp=timestamp,
                     pose_3d=obs.pose_3d,
-                    q_target=retarget_res.q_controlled,
-                    q_actual=safety_rep.q_safe,
+                    pose_vis=obs.pose_visibility,
+                    left_hand_pts=obs.left_hand.landmarks_3d if obs.left_hand is not None else None,
+                    right_hand_pts=obs.right_hand.landmarks_3d if obs.right_hand is not None else None,
+                    q_target=q_desired,
+                    q_filtered=safety_rep.q_safe,
+                    q_actual=ctrl_res.q_actual,
+                    q_dot_actual=ctrl_res.q_dot_actual,
                     ik_error_m=retarget_res.ik_position_error_m,
                     occlusion_flag=obs.occlusion_warning,
                     left_grip_ratio=force_tel.left_grip_ratio,
                     right_grip_ratio=force_tel.right_grip_ratio,
                     left_finger_forces_n=force_tel.left_finger_forces_n,
                     right_finger_forces_n=force_tel.right_finger_forces_n,
+                    left_sim_contact_n=force_tel.left_simulated_contact_force_n,
+                    right_sim_contact_n=force_tel.right_simulated_contact_force_n,
+                    tracking_valid=obs.tracking_valid,
                 )
 
             human_vis = draw_skeleton_overlay(frame_bgr, obs)
@@ -326,26 +531,37 @@ def main(argv: list[str] | None = None) -> int:
             video_writer.release()
         if live_reader is not None:
             live_reader.release()
-        else:
+        elif cap is not None:
             cap.release()
-        tracker.close()
+        if tracker is not None:
+            tracker.close()
         sim.close()
         if not args.headless:
             cv2.destroyAllWindows()
 
-    if recorder is not None and args.save_trajectory is not None and len(recorder.timestamps) > 0:
-        saved = recorder.save(args.save_trajectory)
-        print(f"[Saved trajectory] {saved} ({len(recorder.timestamps)} frames)")
+    saved_npz_path: Path | None = None
+    if recorder is not None and len(recorder.timestamps) > 0:
+        out_npz = args.save_trajectory or (PROJECT_ROOT / "outputs" / "latest_episode.npz")
+        saved_npz_path = recorder.save(out_npz)
+        if args.save_trajectory is not None:
+            print(f"[Saved trajectory] {saved_npz_path} ({len(recorder.timestamps)} frames)")
+        if args.plot_trajectory is not None:
+            plot_p = save_trajectory_comparison_plot(saved_npz_path, args.plot_trajectory)
+            print(f"[Saved trajectory comparison plot] {plot_p}")
 
     summary = metrics_tracker.summary()
     print("\n=== Session Evaluation Summary ===")
-    print(f"Frames processed : {int(summary['total_frames'])}")
-    print(f"Avg latency      : {summary['avg_latency_ms']:.2f} ms")
-    print(f"Avg IK error     : {summary['avg_ik_error_cm']:.2f} cm")
-    print(f"Avg joint jerk   : {summary['avg_jerk']:.2f} rad/s^3")
-    print(f"Feasibility rate : {summary['feasibility_pct']:.1f} %")
-    print(f"Occlusion rate   : {summary['occlusion_pct']:.1f} %")
-    print(f"Peak grip force  : {summary['peak_grip_force_n']:.1f} N")
+    print(f"Frames processed    : {int(summary['total_frames'])}")
+    print(f"Avg latency         : {summary['avg_latency_ms']:.2f} ms")
+    print(f"Avg IK pos error    : {summary['avg_ik_error_cm']:.2f} cm")
+    print(f"Avg tracking RMSE   : {summary['avg_tracking_rmse_rad']:.4f} rad")
+    print(f"Peak joint error    : {summary['peak_joint_error_rad']:.4f} rad")
+    print(f"Stationary jitter   : {summary['stationary_jitter_rad']:.5f} rad")
+    print(f"Avg joint jerk      : {summary['avg_jerk']:.2f} rad/s^3")
+    print(f"Feasibility rate    : {summary['feasibility_pct']:.1f} %")
+    print(f"Occlusion rate      : {summary['occlusion_pct']:.1f} %")
+    print(f"Self-collisions     : {int(summary['total_collisions'])}")
+    print(f"Peak grip proxy     : {summary['peak_grip_force_n']:.1f} N")
     return 0
 
 
