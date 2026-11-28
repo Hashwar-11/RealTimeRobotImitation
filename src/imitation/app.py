@@ -18,6 +18,7 @@ import numpy as np
 
 from imitation.benchmark import format_benchmark_report_text, run_motion_reliability_benchmark
 from imitation.controller import JointPDController
+from imitation.dataset import DemonstrationDatasetManager, DemonstrationQualityAssessor, EpisodeValidator
 from imitation.filters import JointSafetyFilter
 from imitation.imitation_learning import BehavioralCloningPolicy, train_and_evaluate_bc_from_episodes
 from imitation.metrics import MetricsTracker, TrajectoryRecorder, save_trajectory_comparison_plot
@@ -204,6 +205,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to export readable Markdown benchmark report.",
     )
     parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=None,
+        help="Optional root directory for multi-episode DemonstrationDatasetManager storage & manifest.",
+    )
+    parser.add_argument(
+        "--task-label",
+        type=str,
+        default="free_imitation",
+        help="Task or movement label stored in recorded demonstration episode metadata.",
+    )
+    parser.add_argument(
+        "--validate-episode",
+        type=Path,
+        default=None,
+        help="Validate and quality-score an existing `.npz` episode file and exit.",
+    )
+    parser.add_argument(
+        "--export-dataset",
+        type=Path,
+        default=None,
+        help="Export accepted episodes from `--dataset-dir` into a curated export directory.",
+    )
+    parser.add_argument(
         "--ego-pip",
         action="store_true",
         help="Show the binocular egocentric head-camera Picture-in-Picture overlay (or press 'e' live).",
@@ -241,6 +266,35 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[Saved Benchmark JSON]     {out_json}")
         print(f"[Saved Benchmark CSV]      {out_csv}")
         print(f"[Saved Benchmark Markdown] {out_md}")
+        return 0
+
+    if args.validate_episode is not None:
+        val_rep = EpisodeValidator().validate(args.validate_episode)
+        qual_rep = DemonstrationQualityAssessor().assess(args.validate_episode, validation_report=val_rep)
+        print(
+            f"[Episode Validation] {args.validate_episode} | schema=v{val_rep.schema_version} | "
+            f"valid={val_rep.is_valid} | frames={val_rep.num_frames} | duration={val_rep.duration_s:.2f}s | "
+            f"quality={qual_rep.classification.upper()} ({qual_rep.overall_score:.1f}/100)"
+        )
+        if val_rep.errors:
+            print(f"  Errors   : {val_rep.errors}")
+        if val_rep.warnings:
+            print(f"  Warnings : {val_rep.warnings}")
+        if qual_rep.critical_failures:
+            print(f"  Failures : {qual_rep.critical_failures}")
+        if qual_rep.review_reasons:
+            print(f"  Review   : {qual_rep.review_reasons}")
+        return 0 if val_rep.is_valid else 1
+
+    if args.export_dataset is not None and args.video is None and args.replay_episode is None:
+        ds_root = args.dataset_dir or (PROJECT_ROOT / "outputs" / "dataset")
+        mgr = DemonstrationDatasetManager(ds_root)
+        exp_manifest = mgr.export_accepted_dataset(args.export_dataset)
+        print(
+            f"[Exported Curated Dataset] {args.export_dataset} | "
+            f"accepted_episodes={exp_manifest['exported_episodes_count']} | "
+            f"frames={exp_manifest['exported_frames_count']}"
+        )
         return 0
 
     sim = UnitreeG1Simulator(
@@ -338,8 +392,11 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     recorder: TrajectoryRecorder | None = (
-        TrajectoryRecorder(joint_names=retargeter.joint_names)
-        if (args.save_trajectory is not None or args.plot_trajectory is not None)
+        TrajectoryRecorder(
+            joint_names=retargeter.joint_names,
+            task_label=args.task_label,
+        )
+        if (args.save_trajectory is not None or args.plot_trajectory is not None or args.dataset_dir is not None)
         else None
     )
     is_recording = recorder is not None
@@ -387,24 +444,36 @@ def main(argv: list[str] | None = None) -> int:
                         timestamp=timestamp,
                     )
                 pose_ok = bool(np.all(np.isfinite(p3d)))
+                pconf = (
+                    replay_data["pose_confidence"][frame_idx].astype(np.float64)
+                    if "pose_confidence" in replay_data
+                    else pvis.copy()
+                )
                 obs = PerceptionResult(
                     pose_detected=pose_ok,
-                    pose_2d=None,
+                    pose_2d=(
+                        replay_data["human_pose_2d"][frame_idx].astype(np.float64)
+                        if "human_pose_2d" in replay_data and np.all(np.isfinite(replay_data["human_pose_2d"][frame_idx]))
+                        else None
+                    ),
                     pose_3d=p3d if pose_ok else None,
                     pose_visibility=pvis,
+                    pose_confidence=pconf,
                     left_hand=lh_obs,
                     right_hand=rh_obs,
                     occlusion_warning=bool(replay_data["occlusion_flag"][frame_idx]),
                     timestamp=timestamp,
                     tracking_valid=pose_ok,
                 )
+                replay_ep_id = str(replay_data["episode_id"]) if "episode_id" in replay_data else args.replay_episode.stem
+                replay_schema = str(replay_data["schema_version"]) if "schema_version" in replay_data else "1.0"
                 frame_bgr = np.full((args.height, args.width, 3), (28, 32, 40), dtype=np.uint8)
                 cv2.putText(
                     frame_bgr,
-                    f"OFFLINE EPISODE REPLAY (Frame {frame_idx + 1}/{n_rep})",
+                    f"OFFLINE EPISODE REPLAY ({replay_ep_id} | v{replay_schema} | Frame {frame_idx + 1}/{n_rep})",
                     (18, args.height // 2),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.60,
+                    0.52,
                     (120, 225, 180),
                     2,
                     cv2.LINE_AA,
@@ -434,9 +503,11 @@ def main(argv: list[str] | None = None) -> int:
                 obs = tracker.process(frame_bgr, timestamp_ms=int(timestamp * 1000.0), mirrored=mirrored)
                 t_perc = time.perf_counter()
 
-            # Stage 1: Task-Space Retargeting (or Supervised Behavioral Cloning Policy if active)
+            # Stage 1: Task-Space Retargeting (or Exact Recorded Trajectory Reference during Offline Replay)
             retarget_res = retargeter.retarget(obs)
-            if active_bc is not None and obs.pose_3d is not None:
+            if replay_data is not None and "q_target" in replay_data:
+                q_desired = replay_data["q_target"][frame_idx].astype(np.float64)
+            elif active_bc is not None and obs.pose_3d is not None:
                 lh_pts = obs.left_hand.landmarks_3d if obs.left_hand is not None else None
                 rh_pts = obs.right_hand.landmarks_3d if obs.right_hand is not None else None
                 prev_q = controller._q_actual if controller._q_actual is not None else init_q
@@ -444,6 +515,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 q_desired = retarget_res.q_controlled
             t_ret = time.perf_counter()
+
+            # On frame 0, snap trajectory generator, controller, and MuJoCo state to the initial human pose
+            # so demonstrations do not start with an artificial neutral-to-human startup jump
+            if frame_idx == 0:
+                traj_gen.reset(q_desired, initial_t=timestamp)
+                controller.reset(q_desired, initial_t=timestamp)
+                sim.apply_controlled_joints(retargeter.qpos_indices, q_desired)
 
             # Stage 2: Feedback-Aware Adaptive Trajectory Generator & Safety Supervisor
             q_sim_curr, q_dot_sim_curr = sim.get_controlled_state(retargeter.qpos_indices)
@@ -527,22 +605,37 @@ def main(argv: list[str] | None = None) -> int:
             if is_recording and recorder is not None:
                 recorder.append(
                     timestamp=timestamp,
+                    frame_index=frame_idx,
                     control_timestamp=t_ctrl - t_start,
                     pose_3d=obs.pose_3d,
+                    pose_2d=obs.pose_2d,
+                    pose_conf=obs.pose_confidence if obs.pose_confidence is not None else obs.pose_visibility,
                     pose_vis=obs.pose_visibility,
                     left_hand_pts=obs.left_hand.landmarks_3d if obs.left_hand is not None else None,
                     right_hand_pts=obs.right_hand.landmarks_3d if obs.right_hand is not None else None,
+                    left_hand_score=obs.left_hand.score if obs.left_hand is not None else 0.0,
+                    right_hand_score=obs.right_hand.score if obs.right_hand is not None else 0.0,
                     q_target=q_desired,
+                    ik_error_m=retarget_res.ik_position_error_m,
+                    ik_orientation_error_rad=retarget_res.ik_orientation_error_rad,
                     q_filtered=traj_res.q_ref,
                     v_ref=traj_res.v_ref,
+                    a_ref=traj_res.a_ref,
+                    j_ref=traj_res.j_ref,
+                    q_ctrl_cmd=ctrl_res.q_ctrl_target,
+                    applied_torques_nm=ctrl_res.applied_torques_nm,
                     q_actual=ctrl_res.q_actual,
                     q_dot_actual=ctrl_res.q_dot_actual,
                     tracking_error_rad=ctrl_res.tracking_error_rad,
                     joint_confidence=traj_res.confidence,
                     replan_event=traj_res.replan_event,
                     rejected_target_event=traj_res.rejected_target_event,
+                    limit_clipped_count=len(traj_res.clipped_joint_names),
+                    velocity_limited=traj_res.velocity_limited,
+                    acceleration_limited=traj_res.acceleration_limited,
+                    jerk_limited=traj_res.jerk_limited,
+                    degradation_mode=traj_res.degradation_mode,
                     controller_saturation_ratio=ctrl_res.saturation_ratio,
-                    ik_error_m=retarget_res.ik_position_error_m,
                     occlusion_flag=obs.occlusion_warning,
                     left_grip_ratio=force_tel.left_grip_ratio,
                     right_grip_ratio=force_tel.right_grip_ratio,
@@ -585,15 +678,31 @@ def main(argv: list[str] | None = None) -> int:
                     show_ego_pip = not show_ego_pip
                 elif key == ord("r"):
                     if not is_recording:
-                        recorder = TrajectoryRecorder(joint_names=retargeter.joint_names)
+                        recorder = TrajectoryRecorder(
+                            joint_names=retargeter.joint_names,
+                            task_label=args.task_label,
+                        )
+                        recorder.start(task_label=args.task_label)
                         is_recording = True
                     else:
                         is_recording = False
                         if recorder is not None and len(recorder.timestamps) > 0:
+                            recorder.stop()
                             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                             out_path = args.save_trajectory or (PROJECT_ROOT / "outputs" / f"trajectory_{stamp}.npz")
                             saved = recorder.save(out_path)
                             print(f"[Saved trajectory] {saved} ({len(recorder.timestamps)} frames)")
+                elif key == ord("p") and recorder is not None:
+                    if recorder.status == "recording":
+                        recorder.pause()
+                        print("[Recording Paused]")
+                    elif recorder.status == "paused":
+                        recorder.resume()
+                        print("[Recording Resumed]")
+                elif key == ord("x") and recorder is not None:
+                    recorder.discard()
+                    is_recording = False
+                    print("[Recording Discarded]")
 
             frame_idx += 1
     finally:
@@ -610,11 +719,30 @@ def main(argv: list[str] | None = None) -> int:
             cv2.destroyAllWindows()
 
     saved_npz_path: Path | None = None
-    if recorder is not None and len(recorder.timestamps) > 0:
+    if recorder is not None and recorder.status != "discarded" and len(recorder.timestamps) > 0:
+        recorder.stop()
         out_npz = args.save_trajectory or (PROJECT_ROOT / "outputs" / "latest_episode.npz")
         saved_npz_path = recorder.save(out_npz)
         if args.save_trajectory is not None:
             print(f"[Saved trajectory] {saved_npz_path} ({len(recorder.timestamps)} frames)")
+        if args.dataset_dir is not None:
+            ds_mgr = DemonstrationDatasetManager(
+                args.dataset_dir,
+                expected_joint_names=retargeter.joint_names,
+            )
+            ep_meta = ds_mgr.register_episode(saved_npz_path, allow_overwrite=True)
+            print(
+                f"[Registered Dataset Episode] {ep_meta.episode_id} -> {args.dataset_dir} | "
+                f"valid={ep_meta.validation['is_valid']} | "
+                f"quality={ep_meta.quality['classification'].upper()} ({ep_meta.quality['overall_score']:.1f}/100)"
+            )
+            if args.export_dataset is not None:
+                exp_man = ds_mgr.export_accepted_dataset(args.export_dataset)
+                print(
+                    f"[Exported Curated Dataset] {args.export_dataset} | "
+                    f"accepted_episodes={exp_man['exported_episodes_count']} | "
+                    f"frames={exp_man['exported_frames_count']}"
+                )
         if args.plot_trajectory is not None:
             plot_p = save_trajectory_comparison_plot(saved_npz_path, args.plot_trajectory)
             print(f"[Saved trajectory comparison plot] {plot_p}")

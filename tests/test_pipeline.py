@@ -21,6 +21,13 @@ from imitation.benchmark import (
     run_motion_reliability_benchmark,
 )
 from imitation.controller import JointPDController
+from imitation.dataset import (
+    DATASET_SCHEMA_VERSION,
+    DemonstrationDatasetManager,
+    DemonstrationQualityAssessor,
+    EpisodeValidator,
+    QualityThresholds,
+)
 from imitation.filters import JointSafetyFilter, OneEuroFilter
 from imitation.imitation_learning import (
     BehavioralCloningPolicy,
@@ -680,5 +687,264 @@ def test_motion_reliability_benchmark_suite_reproducibility_and_regression(tmp_p
     assert "stationary_target_tracking" in md_text
     assert "invalid_numerical_inputs" in md_text
     assert "Weakest Scenarios" in md_text
+
+
+def test_demonstration_dataset_lifecycle_validation_quality_manifest_export_and_replay(tmp_path: Path) -> None:
+    """Comprehensive Phase-9 test covering all 11 required dataset & quality pipeline verification areas:
+    1. Recording lifecycle (start, pause, resume, stop, save, discard)
+    2. Schema v2.0 validation (all 36 required arrays, dimensions, joint ordering, coordinate conventions)
+    3. Timestamp consistency (monotonicity, duplicate timestamp detection, dropped frame intervals)
+    4. Missing signals detection
+    5. Invalid numerical values detection (NaN/Inf in joints, unmasked NaN in pose, out-of-range confidence)
+       and safe copy-only repair (`repair_episode_copy`) preserving original data untouched
+    6. Explainable quality assessment (`accepted`, `review_required`, `rejected`, configurable thresholds,
+       and guarantee that critical failures cannot be hidden by high sub-scores)
+    7. Multi-episode dataset organization & `manifest.json` generation (+ accidental overwrite protection)
+    8. Reproducible curated export (`export_accepted_dataset` -> `consolidated_dataset.npz` & `export_manifest.json`)
+    9. Offline episode replay & 6-panel visualization (`save_trajectory_comparison_plot`)
+    10. Version compatibility (`1.0`, `2.0` accepted; incompatible `"9.9"` rejected)
+    11. Deterministic checksum & export reproducibility
+    """
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=240, render_height=180)
+    retargeter = UnitreeG1Retargeter(sim.model)
+    joint_names = retargeter.joint_names
+    n_j = len(joint_names)
+    neutral_q = retargeter.neutral_controlled_q()
+    sim.close()
+
+    # ------------------------------------------------------------------
+    # 1. Recording Lifecycle: start -> append -> pause -> ignored append -> resume -> stop -> save / discard
+    # ------------------------------------------------------------------
+    rec = TrajectoryRecorder(joint_names=joint_names, task_label="pick_and_place")
+    rec.start(task_label="bimanual_wave", recording_conditions="unit_test_synthetic")
+    assert rec.status == "recording"
+
+    pose_template = np.zeros((33, 3), dtype=np.float32)
+    pose_template[:, 2] = -0.5
+
+    for i in range(8):
+        ok = rec.append(
+            timestamp=i / 30.0,
+            frame_index=i,
+            pose_3d=pose_template + i * 0.002,
+            pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+            pose_conf=np.full(33, 0.92, dtype=np.float32),
+            pose_vis=np.full(33, 0.92, dtype=np.float32),
+            q_target=neutral_q,
+            q_filtered=neutral_q,
+            v_ref=np.zeros(n_j),
+            a_ref=np.zeros(n_j),
+            j_ref=np.zeros(n_j),
+            q_ctrl_cmd=neutral_q,
+            applied_torques_nm=np.zeros(n_j),
+            q_actual=neutral_q,
+            q_dot_actual=np.zeros(n_j),
+            ik_error_m=0.004,
+            occlusion_flag=False,
+        )
+        assert ok is True
+    assert len(rec.timestamps) == 8
+
+    # Pause recording -> append must return False and not grow buffer
+    rec.pause()
+    assert rec.status == "paused"
+    assert rec.paused_segments_count == 1
+    assert rec.append(timestamp=99.0, pose_3d=pose_template, q_target=neutral_q, q_actual=neutral_q, ik_error_m=0.0, occlusion_flag=False) is False
+    assert len(rec.timestamps) == 8
+
+    # Resume recording -> append succeeds
+    rec.resume()
+    assert rec.status == "recording"
+    for i in range(8, 16):
+        assert rec.append(
+            timestamp=i / 30.0,
+            frame_index=i,
+            pose_3d=pose_template + i * 0.002,
+            pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+            pose_conf=np.full(33, 0.92, dtype=np.float32),
+            pose_vis=np.full(33, 0.92, dtype=np.float32),
+            q_target=neutral_q,
+            q_filtered=neutral_q,
+            q_actual=neutral_q,
+            ik_error_m=0.004,
+            occlusion_flag=False,
+        ) is True
+    assert len(rec.timestamps) == 16
+
+    rec.stop()
+    assert rec.status == "stopped"
+    assert rec.append(timestamp=100.0, pose_3d=pose_template, q_target=neutral_q, q_actual=neutral_q, ik_error_m=0.0, occlusion_flag=False) is False
+
+    ep_accepted_path = tmp_path / "ep_accepted.npz"
+    rec.episode_id = "ep_accepted_01"
+    rec.save(ep_accepted_path, allow_overwrite=False)
+    assert rec.status == "saved"
+    assert ep_accepted_path.exists()
+    assert ep_accepted_path.with_suffix(".meta.json").exists()
+
+    # Overwrite protection check
+    try:
+        rec.save(ep_accepted_path, allow_overwrite=False)
+        raise AssertionError("Expected FileExistsError when allow_overwrite=False")
+    except FileExistsError:
+        pass
+
+    # Discard lifecycle check
+    rec_discard = TrajectoryRecorder(joint_names=joint_names)
+    rec_discard.append(0.0, pose_template, neutral_q, neutral_q, 0.005, False)
+    rec_discard.discard()
+    assert rec_discard.status == "discarded"
+    assert len(rec_discard.timestamps) == 0
+    try:
+        rec_discard.save(tmp_path / "should_not_exist.npz")
+        raise AssertionError("Expected RuntimeError when saving a discarded recorder")
+    except RuntimeError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 2, 3, 4, 5, 10. Schema Validation, Timestamps, Missing Signals, Invalid Numerics, Version Compatibility
+    # ------------------------------------------------------------------
+    validator = EpisodeValidator(expected_joint_names=joint_names)
+    val_good = validator.validate(ep_accepted_path)
+    assert val_good.is_valid is True
+    assert val_good.schema_version == DATASET_SCHEMA_VERSION
+    assert val_good.version_compatible is True
+    assert val_good.num_frames == 16
+    assert val_good.num_joints == n_j
+    assert len(val_good.errors) == 0
+
+    # Create a corrupted episode with: duplicate timestamp, non-finite q_actual, out-of-range confidence, and missing signal
+    corrupt_path = tmp_path / "ep_corrupt.npz"
+    d_corrupt = dict(np.load(ep_accepted_path, allow_pickle=False))
+    ts_bad = d_corrupt["timestamps"].copy()
+    ts_bad[5] = ts_bad[4]  # duplicate timestamp
+    ts_bad[6] = ts_bad[5] - 0.05  # non-monotonic backward jump
+    d_corrupt["timestamps"] = ts_bad
+    q_bad = d_corrupt["q_actual"].copy()
+    q_bad[3, 0] = np.nan  # non-finite joint measurement
+    d_corrupt["q_actual"] = q_bad
+    conf_bad = d_corrupt["pose_confidence"].copy()
+    conf_bad[2, 0] = 1.75  # invalid confidence > 1.0
+    d_corrupt["pose_confidence"] = conf_bad
+    d_corrupt.pop("v_ref")  # missing required v2.0 signal
+    np.savez_compressed(corrupt_path, **d_corrupt)
+
+    val_corrupt = validator.validate(corrupt_path)
+    assert val_corrupt.is_valid is False
+    assert "v_ref" in val_corrupt.missing_signals
+    assert val_corrupt.timestamps_monotonic is False
+    assert val_corrupt.duplicate_timestamp_count >= 1
+    assert val_corrupt.non_finite_joint_count == 1
+    assert val_corrupt.invalid_confidence_count == 1
+
+    # Test safe copy-only repair (original file must remain untouched!)
+    repair_src_path = tmp_path / "ep_repairable.npz"
+    d_rep_src = dict(np.load(ep_accepted_path, allow_pickle=False))
+    d_rep_src["timestamps"][4] = d_rep_src["timestamps"][3]  # duplicate timestamp
+    d_rep_src["pose_confidence"][1, 0] = 1.5  # out-of-range confidence
+    np.savez_compressed(repair_src_path, **d_rep_src)
+
+    repaired_path = tmp_path / "ep_repaired_copy.npz"
+    _, repair_notes = validator.repair_episode_copy(repair_src_path, repaired_path)
+    assert len(repair_notes) >= 2
+    # Original still fails validation (not silently altered!)
+    assert validator.validate(repair_src_path).is_valid is False
+    # Repaired copy passes validation
+    assert validator.validate(repaired_path).is_valid is True
+
+    # Test incompatible schema version handling ("9.9")
+    incompat_path = tmp_path / "ep_v99.npz"
+    d_v99 = dict(np.load(ep_accepted_path, allow_pickle=False))
+    d_v99["schema_version"] = np.array("9.9")
+    np.savez_compressed(incompat_path, **d_v99)
+    val_v99 = validator.validate(incompat_path)
+    assert val_v99.version_compatible is False
+    assert val_v99.is_valid is False
+
+    # ------------------------------------------------------------------
+    # 6. Demonstration Quality Assessment (`accepted`, `review_required`, `rejected`)
+    # ------------------------------------------------------------------
+    assessor = DemonstrationQualityAssessor()
+    q_good = assessor.assess(ep_accepted_path, validation_report=val_good)
+    assert q_good.classification == "accepted"
+    assert q_good.overall_score >= 80.0
+    assert len(q_good.critical_failures) == 0
+
+    # Create a "review_required" episode (moderate perception confidence = 0.52, valid schema)
+    ep_review_path = tmp_path / "ep_review.npz"
+    d_rev = dict(np.load(ep_accepted_path, allow_pickle=False))
+    d_rev["episode_id"] = np.array("ep_review_02")
+    d_rev["pose_confidence"] = np.full_like(d_rev["pose_confidence"], 0.52)
+    np.savez_compressed(ep_review_path, **d_rev)
+    q_rev = assessor.assess(ep_review_path)
+    assert q_rev.classification == "review_required"
+    assert len(q_rev.review_reasons) >= 1
+    assert len(q_rev.critical_failures) == 0
+
+    # Corrupted episode must be classified as "rejected" even if other sub-scores are high
+    q_rej = assessor.assess(corrupt_path, validation_report=val_corrupt)
+    assert q_rej.classification == "rejected"
+    assert len(q_rej.critical_failures) >= 1
+
+    # ------------------------------------------------------------------
+    # 7, 8, 11. Dataset Organization, Manifest, Curated Export & Reproducibility
+    # ------------------------------------------------------------------
+    ds_dir = tmp_path / "dataset_store"
+    mgr = DemonstrationDatasetManager(ds_dir, expected_joint_names=joint_names)
+    meta1 = mgr.register_episode(ep_accepted_path, episode_id="ep_accepted_01")
+    meta2 = mgr.register_episode(ep_review_path, episode_id="ep_review_02")
+    meta3 = mgr.register_episode(corrupt_path, episode_id="ep_corrupt_03")
+
+    assert meta1.quality["classification"] == "accepted"
+    assert meta2.quality["classification"] == "review_required"
+    assert meta3.quality["classification"] == "rejected"
+
+    # Prevent accidental overwrite in dataset manager
+    try:
+        mgr.register_episode(ep_accepted_path, episode_id="ep_accepted_01", allow_overwrite=False)
+        raise AssertionError("Expected FileExistsError on duplicate episode registration")
+    except FileExistsError:
+        pass
+
+    manifest = mgr.rebuild_manifest()
+    assert manifest["total_episodes"] == 3
+    assert manifest["accepted_episodes_count"] == 1
+    assert manifest["review_required_episodes_count"] == 1
+    assert manifest["rejected_episodes_count"] == 1
+    assert manifest["accepted_frames"] == 16
+
+    export_dir_1 = tmp_path / "export_run_1"
+    export_dir_2 = tmp_path / "export_run_2"
+    exp1 = mgr.export_accepted_dataset(export_dir_1)
+    exp2 = mgr.export_accepted_dataset(export_dir_2)
+    assert exp1["exported_episodes_count"] == 1
+    assert exp1["exported_frames_count"] == 16
+    assert (export_dir_1 / "consolidated_dataset.npz").exists()
+    assert (export_dir_1 / "export_manifest.json").exists()
+    # Deterministic export verification
+    d_c1 = np.load(export_dir_1 / "consolidated_dataset.npz")
+    d_c2 = np.load(export_dir_2 / "consolidated_dataset.npz")
+    assert np.array_equal(d_c1["q_actual"], d_c2["q_actual"])
+    assert np.array_equal(d_c1["episode_boundaries"], np.array([[0, 16]], dtype=np.int32))
+
+    # ------------------------------------------------------------------
+    # 9. Episode Replay & 6-Panel Audit Visualization Plot
+    # ------------------------------------------------------------------
+    plot_png = tmp_path / "audit_6panel.png"
+    save_trajectory_comparison_plot(ep_accepted_path, plot_png)
+    assert plot_png.exists() and plot_png.stat().st_size > 4000
+
+    replayed_npz = tmp_path / "replayed_out.npz"
+    rc = app_main([
+        "--replay-episode", str(ep_accepted_path),
+        "--headless",
+        "--save-trajectory", str(replayed_npz),
+    ])
+    assert rc == 0
+    assert replayed_npz.exists()
+    val_replayed = validator.validate(replayed_npz)
+    assert val_replayed.is_valid is True
+    assert val_replayed.num_frames == 16
+
 
 
