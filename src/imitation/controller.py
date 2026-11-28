@@ -71,7 +71,37 @@ class JointPDController:
                 ],
                 dtype=np.float64,
             )
-        self.kd = 2.0 * np.sqrt(self.kp) * 0.35
+        # Use higher damping ratio (0.60) and moderated velocity feedforward on low-inertia finger/wrist actuators
+        # to prevent velocity-feedforward limit-cycle chatter and torque saturation on 1.4 Nm finger joints
+        self.damp_ratio = np.array(
+            [0.60 if ("hand" in n or "wrist" in n) else 0.35 for n in self.joint_names],
+            dtype=np.float64,
+        )
+        self.kd = 2.0 * np.sqrt(self.kp) * self.damp_ratio
+        self.ff_gain_vec = np.array(
+            [
+                min(self.feedforward_vel_gain, 0.45)
+                if "hand" in n
+                else min(self.feedforward_vel_gain, 0.65)
+                if "wrist" in n
+                else self.feedforward_vel_gain
+                for n in self.joint_names
+            ],
+            dtype=np.float64,
+        )
+        # Physical velocity lead time constant for MuJoCo `<position>` actuator target:
+        # Dividing `kd / kp` directly on low-stiffness finger joints (`kp=4.5`) artificially inflated the lead constant
+        # to 0.565 s (17 frames!). Using the closed-loop natural frequency `2 * damp_ratio / omega` (~0.012 s) prevents
+        # 4.5x controller feedforward amplification while preserving phase-lead responsiveness on arm and finger joints.
+        self.ctrl_lead_tau_vec = np.array(
+            [
+                (2.0 * float(self.damp_ratio[i]) / max(self.omega, 10.0)) * float(self.ff_gain_vec[i])
+                if ("hand" in n or "wrist" in n)
+                else float(self.kd[i] / max(float(self.kp[i]), 1e-6)) * float(self.ff_gain_vec[i])
+                for i, n in enumerate(self.joint_names)
+            ],
+            dtype=np.float64,
+        )
 
         if max_torques_nm is not None:
             self.max_torques = np.asarray(max_torques_nm, dtype=np.float64)
@@ -174,16 +204,16 @@ class JointPDController:
         # Compute PD + Velocity Feedforward actuator torque:
         # tau = kp * (q_cmd - q_actual) + kd * (ff * v_cmd - q_dot_actual)
         pos_err_pre = q_cmd - self._q_actual
-        vel_err_pre = self.feedforward_vel_gain * v_cmd - self._q_vel
+        vel_err_pre = self.ff_gain_vec * v_cmd - self._q_vel
         raw_torque = self.kp * pos_err_pre + self.kd * vel_err_pre
 
         sat_mask = np.abs(raw_torque) > self.max_torques
         applied_torque = np.clip(raw_torque, -self.max_torques, self.max_torques)
         saturated_names = [n for n, is_sat in zip(self.joint_names, sat_mask) if bool(is_sat)]
 
-        # Equivalent MuJoCo `<position>` actuator ctrl target (q_ctrl = q_cmd + (kd / kp) * ff * v_cmd)
+        # Equivalent MuJoCo `<position>` actuator ctrl target (q_ctrl = q_cmd + tau_lead * v_cmd)
         q_ctrl_target = np.clip(
-            q_cmd + (self.kd / np.maximum(self.kp, 1e-6)) * (self.feedforward_vel_gain * v_cmd),
+            q_cmd + self.ctrl_lead_tau_vec * v_cmd,
             self.lower_limits,
             self.upper_limits,
         )
@@ -194,7 +224,7 @@ class JointPDController:
         #   e(dt) = (e0 + (v0_rel + w*e0)*dt) * exp(-w*dt)
         w = self.omega
         exp_fac = math.exp(-w * dt)
-        v_ff = self.feedforward_vel_gain * v_cmd
+        v_ff = self.ff_gain_vec * v_cmd
         e0 = self._q_actual - q_cmd
         v0_rel = self._q_vel - v_ff
         c1 = v0_rel + w * e0

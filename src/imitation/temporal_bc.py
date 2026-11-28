@@ -258,9 +258,15 @@ class TemporalObservationBuffer:
             assert left_hand_3d is not None
             lh_tips_curr = ((left_hand_3d[list(FINGER_TIP_INDICES)] - left_hand_3d[0]) / 0.15).reshape(-1).astype(np.float64)
             if self._last_lh_observed_prev_step and self._last_lh_tips is not None and dt_s > 1e-4:
+                tip_diff = lh_tips_curr - self._last_lh_tips
+                # Soft deadzone on palm-normalized fingertip displacement (0.025 ~= 3.75 mm) to prevent stationary depth jitter
+                # from injecting false radial velocity spikes into the TCN window
+                lh_tips_curr = np.where(np.abs(tip_diff) < 0.025, self._last_lh_tips + 0.25 * tip_diff, lh_tips_curr)
                 d_curr = np.linalg.norm(lh_tips_curr.reshape(5, 3), axis=1)
                 d_prev = np.linalg.norm(self._last_lh_tips.reshape(5, 3), axis=1)
-                lh_rad_vel = np.clip((d_curr - d_prev) / max(dt_s, 0.015), -5.0, 5.0)
+                rad_delta = d_curr - d_prev
+                rad_delta = np.sign(rad_delta) * np.maximum(0.0, np.abs(rad_delta) - 0.022)
+                lh_rad_vel = np.clip(rad_delta / max(dt_s, 0.015), -5.0, 5.0)
             else:
                 lh_rad_vel = np.zeros(5, dtype=np.float64)
             lh_tips_feat = lh_tips_curr
@@ -288,9 +294,13 @@ class TemporalObservationBuffer:
             assert right_hand_3d is not None
             rh_tips_curr = ((right_hand_3d[list(FINGER_TIP_INDICES)] - right_hand_3d[0]) / 0.15).reshape(-1).astype(np.float64)
             if self._last_rh_observed_prev_step and self._last_rh_tips is not None and dt_s > 1e-4:
+                tip_diff = rh_tips_curr - self._last_rh_tips
+                rh_tips_curr = np.where(np.abs(tip_diff) < 0.025, self._last_rh_tips + 0.25 * tip_diff, rh_tips_curr)
                 d_curr = np.linalg.norm(rh_tips_curr.reshape(5, 3), axis=1)
                 d_prev = np.linalg.norm(self._last_rh_tips.reshape(5, 3), axis=1)
-                rh_rad_vel = np.clip((d_curr - d_prev) / max(dt_s, 0.015), -5.0, 5.0)
+                rad_delta = d_curr - d_prev
+                rad_delta = np.sign(rad_delta) * np.maximum(0.0, np.abs(rad_delta) - 0.022)
+                rh_rad_vel = np.clip(rad_delta / max(dt_s, 0.015), -5.0, 5.0)
             else:
                 rh_rad_vel = np.zeros(5, dtype=np.float64)
             rh_tips_feat = rh_tips_curr

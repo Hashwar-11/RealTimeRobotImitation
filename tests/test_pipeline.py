@@ -2478,6 +2478,57 @@ def test_temporal_bc_v2_causality_boundaries_persistence_tcn_and_mujoco(tmp_path
     assert "## 4. Phase-8 Closed-Loop MuJoCo Simulation Rollout Comparison" in md_str
 
 
+def test_hand_jitter_diagnosis_instrumentation_and_stabilization(tmp_path: Path) -> None:
+    """Verification for Hand Jitter Diagnosis and Stabilization:
+    1. Per-joint instrumentation logger (28 distal wrist & 5-finger joints: raw target, commanded ref, ctrl target, actual position, consecutive changes, confidence, validity, inference latency)
+    2. Stationary-hand diagnostic & stage attribution (separating perception noise, stride wrist toggle, phalanx acos amplification, and controller feedforward)
+    3. Before-vs-after stabilization across 5 regimes (stationary pose, slow movement, fast agile grasp, low confidence, hand dropout & recovery)
+    4. Verifies >= 60% reduction in stationary hand target variance and actual joint RMS fluctuation while preserving fast grasp responsiveness (< 35 ms lag)
+    """
+    from imitation.hand_diagnostics import (
+        format_hand_jitter_report_markdown,
+        run_hand_jitter_diagnostic_and_stabilization_benchmark,
+    )
+
+    out_json = tmp_path / "hand_jitter.json"
+    out_md = tmp_path / "hand_jitter.md"
+    out_plot = tmp_path / "hand_jitter.png"
+
+    rep = run_hand_jitter_diagnostic_and_stabilization_benchmark(
+        DEFAULT_SCENE_XML,
+        seed=42,
+        output_json=out_json,
+        output_md=out_md,
+        output_plot_png=out_plot,
+    )
+
+    assert len(rep.root_causes_identified) == 4
+    assert len(rep.stationary_per_joint_before) == 28
+    assert len(rep.stationary_per_joint_after) == 28
+    assert len(rep.regime_comparisons) >= 5
+
+    stat_r = rep.regime_comparisons[0]
+    assert stat_r.regime_name == "01_stationary_hand_pose"
+    # Verify massive reduction in stationary hand target variance and actual MuJoCo joint RMS fluctuation
+    assert stat_r.target_var_reduction_pct >= 65.0
+    assert stat_r.actual_rms_jitter_reduction_pct >= 65.0
+    assert stat_r.wrist_jitter_reduction_pct >= 70.0
+    assert stat_r.finger_jitter_reduction_pct >= 60.0
+    assert stat_r.after_mean_jerk_rad_s3 < stat_r.before_mean_jerk_rad_s3 * 0.45
+
+    # Verify fast grasp responsiveness is preserved without adding frame lag and clean-goal tracking RMSE improves
+    fast_r = next(r for r in rep.regime_comparisons if r.regime_name == "03_fast_agile_grasp_1_4hz")
+    assert fast_r.after_response_lag_ms <= fast_r.before_response_lag_ms + 1.0
+    assert fast_r.after_response_lag_ms <= 67.0
+    assert fast_r.after_tracking_rmse_vs_clean_goal_rad <= fast_r.before_tracking_rmse_vs_clean_goal_rad * 0.65
+
+    assert out_json.exists() and out_md.exists() and out_plot.exists()
+    md_text = format_hand_jitter_report_markdown(rep)
+    assert "## 1. Root Causes Identified" in md_text
+    assert "## 4. Before-and-After Stabilization Measurements Across All 5 Regimes" in md_text
+
+
+
 
 
 

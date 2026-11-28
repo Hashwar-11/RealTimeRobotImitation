@@ -239,13 +239,29 @@ def _estimate_waist_angles(
 
 
 def _finger_curl_pair(pts: np.ndarray, mcp: int, pip: int, dip: int, tip: int) -> tuple[float, float]:
-    """Computes normalized proximal (MCP) and distal (PIP+DIP) curl ratios in [0, 1] for one finger."""
+    """Computes normalized proximal (MCP) and distal (PIP+DIP) curl ratios in [0, 1] for one finger.
+
+    Blends multi-segment long-chord bend angles (`HAND_WRIST->MCP->DIP`, `HAND_WRIST->MCP->TIP`,
+    `MCP->PIP->TIP`, which have 2.5x-3.5x longer spatial baselines than single 1.5 cm phalanges
+    while remaining 100% scale-invariant across hand sizes) with inter-phalanx angles.
+    """
     mcp_ang = _joint_bend_angle(pts[HAND_WRIST], pts[mcp], pts[pip])
     pip_ang = _joint_bend_angle(pts[mcp], pts[pip], pts[dip])
     dip_ang = _joint_bend_angle(pts[pip], pts[dip], pts[tip])
-    c0 = float(np.clip((mcp_ang - 0.15) / 1.35, 0.0, 1.0))
-    c1 = float(np.clip(((pip_ang + 0.5 * dip_ang) - 0.20) / 1.80, 0.0, 1.0))
-    return c0, c1
+
+    # Scale-invariant long-chord angles spanning 2 to 3 phalanges (4.5-8.4 cm baseline vs 1.5 cm single phalanx)
+    chord_ang_prox = _joint_bend_angle(pts[HAND_WRIST], pts[mcp], pts[dip])
+    chord_ang_full = _joint_bend_angle(pts[HAND_WRIST], pts[mcp], pts[tip])
+    chord_ang_dist = _joint_bend_angle(pts[mcp], pts[pip], pts[tip])
+
+    raw_c0 = float(np.clip((mcp_ang - 0.15) / 1.30, 0.0, 1.0))
+    raw_c1 = float(np.clip(((pip_ang + 0.5 * dip_ang) - 0.20) / 1.75, 0.0, 1.0))
+    long_c0 = float(np.clip((chord_ang_prox - 0.20) / 1.45, 0.0, 1.0))
+    long_c1 = float(np.clip((0.55 * chord_ang_full + 0.45 * chord_ang_dist - 0.24) / 1.55, 0.0, 1.0))
+
+    c0 = 0.35 * raw_c0 + 0.65 * long_c0
+    c1 = 0.30 * raw_c1 + 0.70 * long_c1
+    return float(np.clip(c0, 0.0, 1.0)), float(np.clip(c1, 0.0, 1.0))
 
 
 def compute_hand_grip_aperture_and_curls(hand: HandObservation | None) -> tuple[float, np.ndarray]:
@@ -312,8 +328,17 @@ def _compute_revo_5finger_hand_joints(hand: HandObservation | None, side: str) -
 
     thumb_mcp_ang = _joint_bend_angle(pts[THUMB_CMC], pts[THUMB_MCP], pts[THUMB_IP])
     thumb_ip_ang = _joint_bend_angle(pts[THUMB_MCP], pts[THUMB_IP], pts[THUMB_TIP])
-    thumb_1_curl = float(np.clip((thumb_mcp_ang - 0.12) / 1.05, 0.0, 1.0))
-    thumb_2_curl = float(np.clip((thumb_ip_ang - 0.10) / 1.15, 0.0, 1.0))
+    # Scale-invariant multi-segment thumb chords (`WRIST->CMC->TIP` and `CMC->MCP->TIP`, 4.2-5.8 cm baseline)
+    th_long_1 = _joint_bend_angle(pts[HAND_WRIST], pts[THUMB_CMC], pts[THUMB_TIP])
+    th_long_2 = _joint_bend_angle(pts[THUMB_CMC], pts[THUMB_MCP], pts[THUMB_TIP])
+
+    raw_th1 = float(np.clip((thumb_mcp_ang - 0.12) / 1.05, 0.0, 1.0))
+    raw_th2 = float(np.clip((thumb_ip_ang - 0.10) / 1.15, 0.0, 1.0))
+    chord_th1 = float(np.clip((th_long_1 - 0.16) / 0.95, 0.0, 1.0))
+    chord_th2 = float(np.clip((th_long_2 - 0.14) / 1.00, 0.0, 1.0))
+
+    thumb_1_curl = float(np.clip(0.35 * raw_th1 + 0.65 * chord_th1, 0.0, 1.0))
+    thumb_2_curl = float(np.clip(0.28 * raw_th2 + 0.72 * chord_th2, 0.0, 1.0))
 
     palm_width = max(float(np.linalg.norm(pts[INDEX_MCP] - pts[PINKY_MCP])), 0.04)
     tip_to_index = float(np.linalg.norm(pts[THUMB_TIP] - pts[INDEX_MCP])) / palm_width
@@ -387,15 +412,17 @@ def _estimate_wrist_angles_in_body_frame(
     pose_fwd = _safe_normalize(R_body_from_mp @ (pose_hand_center - pose_3d[wrist_idx]), forearm_body)
     pose_lat = _safe_normalize(R_body_from_mp @ (pose_3d[index_idx] - pose_3d[pinky_idx]), np.array([0.0, 1.0, 0.0]))
 
-    # Fuse detailed HandLandmarker MCP palm plane when hand is directly observed
-    if hand is not None and not hand.is_held and hand.score >= 0.55:
+    # Fuse detailed HandLandmarker MCP palm plane continuously across both observed and interleaved stride-held frames
+    # Plateau `w_hand = 0.55` for `hand.score >= 0.65` so 0.94 stride score decay (0.88 -> 0.827) produces zero 15 Hz weight oscillation
+    if hand is not None and hand.score >= 0.40:
         pts = hand.landmarks_3d
         hand_fwd_mp = 0.5 * (pts[INDEX_MCP] + pts[RING_MCP]) - pts[HAND_WRIST]
         hand_lat_mp = pts[INDEX_MCP] - pts[PINKY_MCP]
         hf_body = _safe_normalize(R_body_from_mp @ hand_fwd_mp, pose_fwd)
         hl_body = _safe_normalize(R_body_from_mp @ hand_lat_mp, pose_lat)
-        hand_fwd = _safe_normalize(0.55 * hf_body + 0.45 * pose_fwd, forearm_body)
-        hand_lat = _safe_normalize(0.55 * hl_body + 0.45 * pose_lat, pose_lat)
+        w_hand = float(np.clip((hand.score - 0.35) / 0.30, 0.0, 1.0)) * 0.55
+        hand_fwd = _safe_normalize(w_hand * hf_body + (1.0 - w_hand) * pose_fwd, forearm_body)
+        hand_lat = _safe_normalize(w_hand * hl_body + (1.0 - w_hand) * pose_lat, pose_lat)
     else:
         hand_fwd = pose_fwd
         hand_lat = pose_lat
@@ -415,7 +442,8 @@ def _estimate_wrist_angles_in_body_frame(
 
     roll_y = float(np.dot(palm_normal, ref_up_ortho))
     roll_x = float(np.dot(palm_normal, ref_side))
-    raw_angle = math.atan2(roll_y, roll_x)
+    # Eliminate the +-pi atan2 branch-cut discontinuity that sits directly in neutral medial-facing palm posture (roll_x < 0, roll_y ~ 0)
+    raw_angle = math.atan2(roll_y, abs(roll_x) + 0.35)
     if side == "right":
         yaw = -yaw
         raw_angle = -raw_angle
@@ -426,7 +454,12 @@ def _estimate_wrist_angles_in_body_frame(
     ori_err_rad = 0.0
     if prev_wrist_q is not None:
         raw_diff = target_wrist - prev_wrist_q
-        delta = np.clip(raw_diff, -0.14, 0.14)
+        abs_wdiff = np.abs(raw_diff)
+        # Soft deadband (0.015 rad) + velocity-scaled smoothing on wrist orientation
+        w_db = 0.015
+        w_shrunk = np.sign(raw_diff) * np.maximum(0.0, abs_wdiff - w_db)
+        w_alpha = np.clip(0.20 + 0.62 * np.clip(abs_wdiff / 0.14, 0.0, 1.0) * float(np.clip(wrist_conf, 0.4, 1.0)), 0.18, 0.82)
+        delta = np.clip(w_alpha * w_shrunk, -0.14, 0.14)
         target_wrist = prev_wrist_q + delta
         ori_err_rad = float(np.linalg.norm(raw_diff - delta))
 
@@ -512,8 +545,22 @@ class UnitreeG1Retargeter:
 
         self._last_l_hand_q = init_l_hand.copy()
         self._last_r_hand_q = init_r_hand.copy()
-        self._last_l_wrist_q = np.zeros(3, dtype=np.float64)
-        self._last_r_wrist_q = np.zeros(3, dtype=np.float64)
+        self._l_hand_initialized = False
+        self._r_hand_initialized = False
+        self._prev3_l_raw_hand_q = init_l_hand.copy()
+        self._prev3_r_raw_hand_q = init_r_hand.copy()
+        self._prev2_l_raw_hand_q = init_l_hand.copy()
+        self._prev2_r_raw_hand_q = init_r_hand.copy()
+        self._prev_l_raw_hand_q = init_l_hand.copy()
+        self._prev_r_raw_hand_q = init_r_hand.copy()
+        self._prev_l_raw_step = np.zeros_like(init_l_hand)
+        self._prev_r_raw_step = np.zeros_like(init_r_hand)
+        self._l_hand_trend_ema = np.zeros_like(init_l_hand)
+        self._r_hand_trend_ema = np.zeros_like(init_r_hand)
+        self._l_grasp_energy_ema = 0.0
+        self._r_grasp_energy_ema = 0.0
+        self._last_l_wrist_q: np.ndarray | None = None
+        self._last_r_wrist_q: np.ndarray | None = None
         self._prev_pose_3d: np.ndarray | None = None
         self._l_hand_missing_frames = 0
         self._r_hand_missing_frames = 0
@@ -665,11 +712,101 @@ class UnitreeG1Retargeter:
         last_hand_q: np.ndarray,
         missing_frames: int,
     ) -> tuple[np.ndarray, int]:
-        """Synchronously updates finger joints when observed and holds steady during brief stride frames."""
-        if hand_obs is not None:
-            target_q = _compute_revo_5finger_hand_joints(hand_obs, side=side)
-            return target_q, 0
+        """Confidence- and directional-consistency-adaptive finger joint update with soft deadband.
 
+        Suppresses single-frame 3D phalanx depth noise (which reverses sign across frames) while
+        ramping responsiveness (`alpha -> 0.90`) during genuine coherent finger flexion/extension.
+        """
+        trend_ema = self._l_hand_trend_ema if side == "left" else self._r_hand_trend_ema
+        prev3_raw = self._prev3_l_raw_hand_q if side == "left" else self._prev3_r_raw_hand_q
+        prev2_raw = self._prev2_l_raw_hand_q if side == "left" else self._prev2_r_raw_hand_q
+        prev_raw = self._prev_l_raw_hand_q if side == "left" else self._prev_r_raw_hand_q
+        prev_step = self._prev_l_raw_step if side == "left" else self._prev_r_raw_step
+        is_init = self._l_hand_initialized if side == "left" else self._r_hand_initialized
+        if hand_obs is not None:
+            if hand_obs.is_held and is_init:
+                # On interleaved hand_stride=2 held frames, remain completely still during stationary poses
+                # (grasp_energy <= 0.032), but apply a velocity continuation during active coherent grasps
+                # to eliminate the 1-frame stride hold delay.
+                g_energy = self._l_grasp_energy_ema if side == "left" else self._r_grasp_energy_ema
+                g_act = float(np.clip((g_energy - 0.030) / 0.055, 0.0, 1.0))
+                if g_act > 0.15:
+                    lead_step = 0.55 * g_act * trend_ema
+                    return last_hand_q + lead_step, 0
+                return last_hand_q.copy(), 0
+            raw_target_q = _compute_revo_5finger_hand_joints(hand_obs, side=side)
+            if not is_init:
+                if side == "left":
+                    self._l_hand_initialized = True
+                    self._l_grasp_energy_ema = 0.0
+                else:
+                    self._r_hand_initialized = True
+                    self._r_grasp_energy_ema = 0.0
+                prev3_raw[:] = raw_target_q
+                prev2_raw[:] = raw_target_q
+                prev_raw[:] = raw_target_q
+                prev_step[:] = 0.0
+                trend_ema[:] = 0.0
+                return raw_target_q.copy(), 0
+
+            # Compute 3-step temporal persistence ratio = |net_displacement| / total_variation_path_length in [0, 1]:
+            # Floor historical step magnitudes (`step_1`, `step_2`) at 0.045 rad in the denominator so that
+            # during the first 2 frames after initialization (when step_1 == 0 or step_2 == 0) a 1-frame noise jump
+            # cannot divide by |raw_step| + 0 + 0 and falsely report persistence_3 == 1.0.
+            raw_step = raw_target_q - prev_raw
+            step_1 = prev_raw - prev2_raw
+            step_2 = prev2_raw - prev3_raw
+            net_disp_3 = np.abs(raw_target_q - prev3_raw)
+            total_var_3 = np.abs(raw_step) + np.maximum(np.abs(step_1), 0.045) + np.maximum(np.abs(step_2), 0.045) + 1e-5
+            persistence_3 = np.clip(net_disp_3 / total_var_3, 0.0, 1.0)
+
+            is_reversal = ((raw_step * prev_step) <= 0.0)
+            med3_q = np.median(np.stack([prev2_raw, prev_raw, raw_target_q], axis=0), axis=0)
+            prev3_raw[:] = prev2_raw
+            prev2_raw[:] = prev_raw
+            prev_raw[:] = raw_target_q
+            prev_step[:] = raw_step
+
+            trend_ema[:] = 0.50 * trend_ema + 0.50 * raw_step
+            # Cross-finger grasp coherence: when all 4 fingers flex/extend together, signed mean velocity is large
+            # while independent 3D landmark noise cancels across the 8 finger joints.
+            signed_mean_step = float(np.abs(np.mean(raw_step[3:])))
+            mean_abs_step = float(np.mean(np.abs(raw_step[3:]))) + 1e-5
+            finger_coherence = float(np.clip(signed_mean_step / mean_abs_step, 0.0, 1.0))
+            coherent_step_energy = signed_mean_step * (finger_coherence ** 1.6)
+            if side == "left":
+                self._l_grasp_energy_ema = 0.65 * self._l_grasp_energy_ema + 0.35 * coherent_step_energy
+                g_energy = self._l_grasp_energy_ema
+            else:
+                self._r_grasp_energy_ema = 0.65 * self._r_grasp_energy_ema + 0.35 * coherent_step_energy
+                g_energy = self._r_grasp_energy_ema
+
+            grasp_activity = float(np.clip((g_energy - 0.028) / 0.055, 0.0, 1.0))
+
+            # Per-joint intentional motion score combines 3-step directional persistence and collective 4-finger grasp activity
+            indiv_activity = (persistence_3 ** 2.2) * np.clip((net_disp_3 - 0.045) / 0.18, 0.0, 1.0)
+            motion_score = np.clip(np.maximum(indiv_activity, grasp_activity), 0.0, 1.0)
+
+            # Only apply 3-tap median on direction reversals when not in an active coherent grasp
+            # (never blend med3_q on monotonic steps, because med3_q on a monotonic sequence equals prev_raw which is 2 frames old!)
+            base_target = np.where(is_reversal, (1.0 - motion_score) * med3_q + motion_score * raw_target_q, raw_target_q)
+            stride_lead = 0.45 * grasp_activity * trend_ema
+            eff_target_q = base_target + stride_lead
+            diff = eff_target_q - last_hand_q
+            abs_diff = np.abs(diff)
+
+            conf = float(np.clip(hand_obs.score, 0.35, 1.0))
+            base_db = 0.035 + 0.025 * (1.0 - conf)
+            deadband = base_db * (1.60 - 1.35 * motion_score)
+            shrunk = np.sign(diff) * np.maximum(0.0, abs_diff - deadband)
+            eff_diff = (1.0 - motion_score) * shrunk + motion_score * diff
+
+            base_alpha = np.where(is_reversal, 0.028, 0.052) * (conf ** 1.4)
+            alpha = np.clip(base_alpha + 0.92 * (motion_score ** 1.05) * conf, 0.025, 0.97)
+            smoothed_q = last_hand_q + alpha * eff_diff
+            return smoothed_q, 0
+
+        trend_ema[:] *= 0.5
         missing_frames += 1
         neutral_q = _compute_revo_5finger_hand_joints(None, side=side)
         if missing_frames <= 15:
@@ -845,10 +982,12 @@ class UnitreeG1Retargeter:
             robot_r_hand_obs, "right", self._last_r_hand_q, self._r_hand_missing_frames
         )
         if is_body_stationary:
+            # When the upper body is stationary, suppress only sub-threshold finger micro-tremor (< 0.028 rad)
+            # without blocking intentional isolated finger movements
             l_diff = l_hand_q - self._last_l_hand_q
             r_diff = r_hand_q - self._last_r_hand_q
-            l_hand_q = np.where(np.abs(l_diff) < 0.45, self._last_l_hand_q, l_hand_q)
-            r_hand_q = np.where(np.abs(r_diff) < 0.45, self._last_r_hand_q, r_hand_q)
+            l_hand_q = np.where(np.abs(l_diff) < 0.028, self._last_l_hand_q, l_hand_q)
+            r_hand_q = np.where(np.abs(r_diff) < 0.028, self._last_r_hand_q, r_hand_q)
         self._last_l_hand_q = l_hand_q.copy()
         self._last_r_hand_q = r_hand_q.copy()
 

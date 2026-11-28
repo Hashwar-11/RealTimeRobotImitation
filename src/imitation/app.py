@@ -28,6 +28,10 @@ from imitation.dataset import (
     replay_and_curate_recorded_sessions_to_v2,
 )
 from imitation.filters import JointSafetyFilter
+from imitation.hand_diagnostics import (
+    format_hand_jitter_report_markdown,
+    run_hand_jitter_diagnostic_and_stabilization_benchmark,
+)
 from imitation.imitation_learning import (
     BCTrainingConfig,
     BehavioralCloningPolicy,
@@ -400,6 +404,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to save the 6-panel Policy Comparative Benchmark PNG dashboard.",
     )
     parser.add_argument(
+        "--diagnose-hand-jitter",
+        action="store_true",
+        help="Run the Hand & Finger Jitter Diagnosis, Per-Joint Instrumentation, and Before-vs-After Stabilization Benchmark.",
+    )
+    parser.add_argument(
+        "--hand-jitter-json",
+        type=Path,
+        default=None,
+        help="Optional path to export Hand Jitter Diagnosis & Stabilization report as JSON.",
+    )
+    parser.add_argument(
+        "--hand-jitter-md",
+        type=Path,
+        default=None,
+        help="Optional path to export Hand Jitter Diagnosis & Stabilization report as Markdown.",
+    )
+    parser.add_argument(
+        "--hand-jitter-plot",
+        type=Path,
+        default=None,
+        help="Optional path to save the 4-panel Hand Jitter Stabilization PNG dashboard.",
+    )
+    parser.add_argument(
         "--ego-pip",
         action="store_true",
         help="Show the binocular egocentric head-camera Picture-in-Picture overlay (or press 'e' live).",
@@ -615,9 +642,34 @@ def main(argv: list[str] | None = None) -> int:
         sim.close()
         return 0
 
-    active_bc: BehavioralCloningPolicy | None = None
-    if args.bc_policy is not None and args.bc_policy.exists():
-        active_bc = BehavioralCloningPolicy.load(args.bc_policy)
+    if args.diagnose_hand_jitter:
+        out_hj_json = args.hand_jitter_json or (PROJECT_ROOT / "outputs" / "hand_jitter_diagnosis_report.json")
+        out_hj_md = args.hand_jitter_md or (PROJECT_ROOT / "outputs" / "hand_jitter_diagnosis_report.md")
+        out_hj_plot = args.hand_jitter_plot or (PROJECT_ROOT / "outputs" / "hand_jitter_diagnosis_dashboard.png")
+        bcv2_ckpt = args.bc_v2_policy or (PROJECT_ROOT / "outputs" / "bc_v2_temporal_policy.npz")
+        hj_rep = run_hand_jitter_diagnostic_and_stabilization_benchmark(
+            args.scene_xml,
+            bc_v2_checkpoint_path=bcv2_ckpt if bcv2_ckpt.exists() else None,
+            seed=42,
+            output_json=out_hj_json,
+            output_md=out_hj_md,
+            output_plot_png=out_hj_plot,
+        )
+        print(format_hand_jitter_report_markdown(hj_rep))
+        print(f"[Saved Hand Jitter JSON]     {out_hj_json}")
+        print(f"[Saved Hand Jitter Markdown] {out_hj_md}")
+        print(f"[Saved Hand Jitter Plot PNG] {out_hj_plot}")
+        sim.close()
+        return 0
+
+    active_bc: BehavioralCloningPolicy | TemporalConvNetBCPolicy | None = None
+    ckpt_to_load = args.bc_v2_policy if (args.bc_v2_policy is not None and args.bc_v2_policy.exists()) else args.bc_policy
+    if ckpt_to_load is not None and ckpt_to_load.exists():
+        d_ck = np.load(ckpt_to_load, allow_pickle=False)
+        if "policy_version" in d_ck and str(d_ck["policy_version"]) == "bc_v2_tcn":
+            active_bc = TemporalConvNetBCPolicy.load(ckpt_to_load)
+        else:
+            active_bc = BehavioralCloningPolicy.load(ckpt_to_load)
 
     init_q = retargeter.neutral_controlled_q()
     traj_gen = AdaptiveTrajectoryGenerator(
@@ -799,7 +851,21 @@ def main(argv: list[str] | None = None) -> int:
                 lh_pts = obs.left_hand.landmarks_3d if obs.left_hand is not None else None
                 rh_pts = obs.right_hand.landmarks_3d if obs.right_hand is not None else None
                 prev_q = controller._q_actual if controller._q_actual is not None else init_q
-                q_desired = active_bc.predict(obs.pose_3d, obs.pose_visibility, lh_pts, rh_pts, prev_q)
+                if isinstance(active_bc, TemporalConvNetBCPolicy):
+                    l_sc = obs.left_hand.score if obs.left_hand is not None else 0.0
+                    r_sc = obs.right_hand.score if obs.right_hand is not None else 0.0
+                    q_desired = active_bc.predict(
+                        obs.pose_3d,
+                        obs.pose_confidence if obs.pose_confidence is not None else obs.pose_visibility,
+                        lh_pts,
+                        rh_pts,
+                        prev_q,
+                        timestamp=timestamp,
+                        hand_scores=np.array([l_sc, r_sc]),
+                        tracking_valid=obs.tracking_valid,
+                    )
+                else:
+                    q_desired = active_bc.predict(obs.pose_3d, obs.pose_visibility, lh_pts, rh_pts, prev_q)
             else:
                 q_desired = retarget_res.q_controlled
             t_ret = time.perf_counter()

@@ -226,6 +226,18 @@ class AdaptiveTrajectoryGenerator:
             else np.asarray(neutral_q, dtype=np.float64).copy()
         )
         self.deadband_rad = float(deadband_rad)
+        # Per-joint-group soft deadband: distal finger & wrist joints experience higher monocular 3D depth noise
+        self.deadband_vec = np.array(
+            [
+                max(self.deadband_rad, 0.0110)
+                if "hand" in n
+                else max(self.deadband_rad, 0.0065)
+                if "wrist" in n
+                else self.deadband_rad
+                for n in self.joint_names
+            ],
+            dtype=np.float64,
+        )
 
         # Group-specific kinematic & dynamic envelopes (Waist, Arm, Wrist, Finger)
         v_max = np.array(
@@ -251,7 +263,7 @@ class AdaptiveTrajectoryGenerator:
         )
         self.base_omega = np.array(
             [
-                22.0 if "waist" in n else 30.0 if ("shoulder" in n or "elbow" in n) else 34.0 if "wrist" in n else 38.0
+                22.0 if "waist" in n else 30.0 if ("shoulder" in n or "elbow" in n) else 32.0 if "wrist" in n else 34.0
                 for n in self.joint_names
             ],
             dtype=np.float64,
@@ -461,11 +473,12 @@ class AdaptiveTrajectoryGenerator:
         # ------------------------------------------------------------------
         # Phase 2 & 3: Continuous Second/Third-Order Reference Trajectory Step
         # ------------------------------------------------------------------
-        # C1-continuous soft-deadband around current reference to suppress stationary micro-tremor
+        # C1-continuous per-joint soft-deadband around current reference to suppress stationary micro-tremor
         err = q_goal - self._q_ref
         abs_err = np.abs(err)
-        shrunk_err = np.sign(err) * np.maximum(0.0, abs_err - self.deadband_rad)
-        blend = np.clip(abs_err / max(3.0 * self.deadband_rad, 1e-6), 0.0, 1.0)
+        db_vec = self.deadband_vec if self.deadband_rad > 0.0 else np.zeros_like(abs_err)
+        shrunk_err = np.sign(err) * np.maximum(0.0, abs_err - db_vec)
+        blend = np.clip(abs_err / np.maximum(3.0 * db_vec, 1e-6), 0.0, 1.0)
         eff_err = (1.0 - blend) * shrunk_err + blend * err
 
         # Confidence, speed & recovery-scaled natural frequency omega_eff
