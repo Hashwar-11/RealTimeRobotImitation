@@ -23,6 +23,7 @@ from imitation.metrics import MetricsTracker, TrajectoryRecorder, save_trajector
 from imitation.perception import HandObservation, PerceptionResult, PoseHandTracker
 from imitation.retargeting import UnitreeG1Retargeter
 from imitation.sim import CAMERA_PRESETS, UnitreeG1Simulator
+from imitation.trajectory import AdaptiveTrajectoryGenerator
 from imitation.visualization import compose_side_by_side, draw_skeleton_overlay
 
 
@@ -236,21 +237,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.bc_policy is not None and args.bc_policy.exists():
         active_bc = BehavioralCloningPolicy.load(args.bc_policy)
 
-    safety = JointSafetyFilter(
+    init_q = retargeter.neutral_controlled_q()
+    traj_gen = AdaptiveTrajectoryGenerator(
         joint_names=retargeter.joint_names,
         lower_limits=retargeter.lower_limits,
         upper_limits=retargeter.upper_limits,
+        neutral_q=init_q,
     )
-    init_q = retargeter.neutral_controlled_q()
-    safety.reset(init_q)
+    traj_gen.reset(init_q)
 
     controller = JointPDController(
         joint_names=retargeter.joint_names,
         lower_limits=retargeter.lower_limits,
         upper_limits=retargeter.upper_limits,
-        natural_freq_hz=15.0,
+        natural_freq_hz=16.0,
     )
     controller.reset(init_q)
+    sim.apply_controlled_joints(retargeter.qpos_indices, init_q)
     metrics_tracker = MetricsTracker(window_size=60)
 
     cap: cv2.VideoCapture | None = None
@@ -401,21 +404,35 @@ def main(argv: list[str] | None = None) -> int:
                 q_desired = retarget_res.q_controlled
             t_ret = time.perf_counter()
 
-            # Stage 2: Soft-Deadband Trajectory Generation & Safety Filter
-            safety_rep = safety.apply(
+            # Stage 2: Feedback-Aware Adaptive Trajectory Generator & Safety Supervisor
+            q_sim_curr, q_dot_sim_curr = sim.get_controlled_state(retargeter.qpos_indices)
+            traj_res = traj_gen.step(
                 q_desired,
                 timestamp=timestamp,
                 confidence=retarget_res.joint_confidence,
+                q_actual=q_sim_curr,
+                v_actual=q_dot_sim_curr,
+                ik_error_m=retarget_res.ik_position_error_m,
+                occlusion_warning=obs.occlusion_warning,
             )
 
-            # Stage 3: Closed-Loop Analytical Critically-Damped PD Controller
-            ctrl_res = controller.step(safety_rep.q_safe, timestamp=timestamp)
+            # Stage 3: Feedback-Aware Closed-Loop PD + Velocity Feedforward Controller
+            ctrl_res = controller.step(
+                traj_res.q_ref,
+                timestamp=timestamp,
+                v_commanded=traj_res.v_ref,
+                q_measured=q_sim_curr,
+                q_dot_measured=q_dot_sim_curr,
+                q_raw_ik=q_desired,
+            )
             t_ctrl = time.perf_counter()
 
             # Stage 4: MuJoCo Execution, Collision Check, and Render
             force_tel = sim.apply_controlled_joints(
                 retargeter.qpos_indices,
                 ctrl_res.q_actual,
+                q_dot_values=ctrl_res.q_dot_actual,
+                ctrl_targets=ctrl_res.q_ctrl_target,
                 lower_body_qpos_indices=retargeter.lower_body_qpos_indices,
                 lower_body_q_values=retarget_res.q_lower_body,
                 pelvis_z_offset=retarget_res.pelvis_z_offset,
@@ -437,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
                 timestamp=timestamp,
                 q_actual=ctrl_res.q_actual,
                 q_desired=q_desired,
-                q_filtered=safety_rep.q_safe,
+                q_filtered=traj_res.q_ref,
                 capture_ms=(t_cap - t0) * 1000.0,
                 perception_ms=(t_perc - t_cap) * 1000.0,
                 retarget_ms=(t_ret - t_perc) * 1000.0,
@@ -445,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
                 sim_render_ms=(t_sim - t_ctrl) * 1000.0,
                 ik_position_error_m=retarget_res.ik_position_error_m,
                 ik_orientation_error_rad=retarget_res.ik_orientation_error_rad,
-                joint_limit_warnings=safety_rep.clipped_joint_names,
+                joint_limit_warnings=traj_res.clipped_joint_names,
                 controller_saturation_ratio=ctrl_res.saturation_ratio,
                 pose_detected=obs.pose_detected,
                 left_hand_detected=obs.left_hand is not None,
@@ -453,6 +470,11 @@ def main(argv: list[str] | None = None) -> int:
                 mean_landmark_confidence=mean_conf,
                 occlusion_warning=obs.occlusion_warning,
                 collision_count=force_tel.self_collision_count,
+                replan_event=traj_res.replan_event,
+                rejected_target_event=traj_res.rejected_target_event,
+                degradation_mode=traj_res.degradation_mode,
+                max_velocity_limit=traj_gen.max_velocity,
+                max_acceleration_limit=traj_gen.max_acceleration,
                 left_grip_ratio=force_tel.left_grip_ratio,
                 right_grip_ratio=force_tel.right_grip_ratio,
                 left_force_n=force_tel.left_total_force_n,
@@ -464,14 +486,21 @@ def main(argv: list[str] | None = None) -> int:
             if is_recording and recorder is not None:
                 recorder.append(
                     timestamp=timestamp,
+                    control_timestamp=t_ctrl - t_start,
                     pose_3d=obs.pose_3d,
                     pose_vis=obs.pose_visibility,
                     left_hand_pts=obs.left_hand.landmarks_3d if obs.left_hand is not None else None,
                     right_hand_pts=obs.right_hand.landmarks_3d if obs.right_hand is not None else None,
                     q_target=q_desired,
-                    q_filtered=safety_rep.q_safe,
+                    q_filtered=traj_res.q_ref,
+                    v_ref=traj_res.v_ref,
                     q_actual=ctrl_res.q_actual,
                     q_dot_actual=ctrl_res.q_dot_actual,
+                    tracking_error_rad=ctrl_res.tracking_error_rad,
+                    joint_confidence=traj_res.confidence,
+                    replan_event=traj_res.replan_event,
+                    rejected_target_event=traj_res.rejected_target_event,
+                    controller_saturation_ratio=ctrl_res.saturation_ratio,
                     ik_error_m=retarget_res.ik_position_error_m,
                     occlusion_flag=obs.occlusion_warning,
                     left_grip_ratio=force_tel.left_grip_ratio,
@@ -555,9 +584,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Avg latency         : {summary['avg_latency_ms']:.2f} ms")
     print(f"Avg IK pos error    : {summary['avg_ik_error_cm']:.2f} cm")
     print(f"Avg tracking RMSE   : {summary['avg_tracking_rmse_rad']:.4f} rad")
+    print(f"Avg RawIK->Act RMSE : {summary['avg_raw_ik_rmse_rad']:.4f} rad")
     print(f"Peak joint error    : {summary['peak_joint_error_rad']:.4f} rad")
     print(f"Stationary jitter   : {summary['stationary_jitter_rad']:.5f} rad")
     print(f"Avg joint jerk      : {summary['avg_jerk']:.2f} rad/s^3")
+    print(f"Trajectory replans  : {int(summary['total_replans'])}")
+    print(f"Rejected jumps      : {int(summary['total_rejected_targets'])}")
+    print(f"Actuator saturation : {summary['avg_saturation_pct']:.2f} %")
     print(f"Feasibility rate    : {summary['feasibility_pct']:.1f} %")
     print(f"Occlusion rate      : {summary['occlusion_pct']:.1f} %")
     print(f"Self-collisions     : {int(summary['total_collisions'])}")

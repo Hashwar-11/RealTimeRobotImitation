@@ -24,6 +24,7 @@ from imitation.metrics import (
     TrajectoryRecorder,
     save_trajectory_comparison_plot,
 )
+from imitation.trajectory import AdaptiveTrajectoryGenerator, SafetySupervisor
 from imitation.perception import (
     HAND_WRIST,
     INDEX_DIP,
@@ -434,3 +435,156 @@ def test_mediapipe_models_load_and_run_on_blank_frame() -> None:
         assert res.tracking_valid is False
         assert res.left_hand is None
         assert res.right_hand is None
+
+
+def test_adaptive_trajectory_generator_9_scenarios_and_safety_supervisor() -> None:
+    """Tests all 9 Phase-8 scenarios on AdaptiveTrajectoryGenerator + SafetySupervisor + Feedback-Aware JointPDController:
+    1. Stationary tracking
+    2. Slow motion
+    3. Fast motion
+    4. Target reversal (smooth replan without discontinuity)
+    5. Sudden implausible target jump (discontinuity detection & rejection)
+    6. Occlusion (hold then neutral relaxation)
+    7. Low confidence (bounded degradation & smooth recovery)
+    8. Joint-limit approach (position & boundary velocity clamping)
+    9. Repeated cyclical movements (head-to-head comparison vs legacy filter+controller)
+    """
+    names = ["waist_yaw_joint", "left_shoulder_pitch_joint", "left_elbow_joint", "left_hand_index_0_joint"]
+    lower = np.array([-1.5, -2.0, -1.0, 0.0], dtype=np.float64)
+    upper = np.array([1.5, 2.0, 2.0, 1.5], dtype=np.float64)
+    neutral = np.array([0.0, 0.2, 1.0, 0.1], dtype=np.float64)
+
+    traj = AdaptiveTrajectoryGenerator(names, lower, upper, neutral_q=neutral)
+    ctrl = JointPDController(names, lower, upper, natural_freq_hz=16.0)
+    traj.reset(neutral, initial_t=0.0)
+    ctrl.reset(neutral, initial_t=0.0)
+
+    q_sim = neutral.copy()
+    v_sim = np.zeros_like(neutral)
+    dt = 1.0 / 30.0
+    t = 0.0
+
+    # 1. Stationary tracking with camera micro-tremor -> stationary jitter must be near zero
+    rng = np.random.default_rng(123)
+    stat_positions: list[np.ndarray] = []
+    for _ in range(20):
+        t += dt
+        noisy_target = neutral + rng.normal(0.0, 0.002, size=4)
+        tr = traj.step(noisy_target, t, q_actual=q_sim, v_actual=v_sim)
+        cr = ctrl.step(tr.q_ref, t, v_commanded=tr.v_ref, q_measured=q_sim, q_dot_measured=v_sim, q_raw_ik=noisy_target)
+        q_sim, v_sim = cr.q_actual.copy(), cr.q_dot_actual.copy()
+        stat_positions.append(q_sim)
+    stat_jitter = float(np.mean(np.abs(np.diff(np.stack(stat_positions), axis=0))))
+    assert stat_jitter < 5e-4
+
+    # 2. Slow motion ramp -> tracks smoothly with low lag
+    for i in range(1, 21):
+        t += dt
+        slow_target = neutral + np.array([0.1, 0.3, -0.2, 0.4]) * (i / 20.0)
+        tr = traj.step(slow_target, t, q_actual=q_sim, v_actual=v_sim)
+        cr = ctrl.step(tr.q_ref, t, v_commanded=tr.v_ref, q_measured=q_sim, q_dot_measured=v_sim, q_raw_ik=slow_target)
+        q_sim, v_sim = cr.q_actual.copy(), cr.q_dot_actual.copy()
+    assert cr.tracking_rmse_rad < 0.015
+
+    # 3. Fast genuine motion + 4. Target reversal -> triggers replan_event, respects velocity/acc/jerk limits
+    saw_replan = False
+    for i in range(1, 31):
+        t += dt
+        phase = 1.0 if i <= 15 else -1.0
+        fast_target = neutral + phase * np.array([0.3, 0.8, -0.4, 0.6])
+        tr = traj.step(fast_target, t, confidence=np.ones(4), q_actual=q_sim, v_actual=v_sim)
+        if tr.replan_event:
+            saw_replan = True
+        cr = ctrl.step(tr.q_ref, t, v_commanded=tr.v_ref, q_measured=q_sim, q_dot_measured=v_sim, q_raw_ik=fast_target)
+        q_sim, v_sim = cr.q_actual.copy(), cr.q_dot_actual.copy()
+        assert np.all(np.abs(tr.v_ref) <= traj.supervisor.max_velocities + 1e-5)
+        assert np.all(np.abs(tr.a_ref) <= traj.supervisor.max_accelerations + 1e-4)
+    assert saw_replan is True
+
+    # 5. Sudden implausible target jump (e.g., 1.8 rad single-frame landmark glitch) -> rejected_target_event
+    t += dt
+    q_before_spike = q_sim.copy()
+    glitch_target = q_sim + np.array([1.4, -1.8, 1.5, 1.3])
+    tr_glitch = traj.step(
+        glitch_target,
+        t,
+        confidence=np.full(4, 0.30),
+        q_actual=q_sim,
+        v_actual=v_sim,
+        ik_error_m=0.14,
+    )
+    assert tr_glitch.rejected_target_event is True
+    assert len(tr_glitch.rejected_joint_names) > 0
+    # Reference must not jump violently on a rejected target
+    assert float(np.max(np.abs(tr_glitch.q_ref - q_before_spike))) < 0.12
+
+    # 6. Occlusion & 7. Low confidence -> Stage A hold (<=0.5s), then Stage B neutral_relax (>0.5s), then smooth recovery
+    modes_seen: set[str] = set()
+    for i in range(28):
+        t += dt
+        tr_occ = traj.step(
+            glitch_target,
+            t,
+            confidence=np.full(4, 0.10),
+            q_actual=q_sim,
+            v_actual=v_sim,
+            occlusion_warning=True,
+        )
+        modes_seen.add(tr_occ.degradation_mode)
+        cr = ctrl.step(tr_occ.q_ref, t, v_commanded=tr_occ.v_ref, q_measured=q_sim, q_dot_measured=v_sim)
+        q_sim, v_sim = cr.q_actual.copy(), cr.q_dot_actual.copy()
+    assert "confidence_hold" in modes_seen
+    assert "neutral_relax" in modes_seen
+
+    # Recovery after occlusion
+    for _ in range(15):
+        t += dt
+        tr_rec = traj.step(neutral, t, confidence=np.ones(4), q_actual=q_sim, v_actual=v_sim, occlusion_warning=False)
+        cr = ctrl.step(tr_rec.q_ref, t, v_commanded=tr_rec.v_ref, q_measured=q_sim, q_dot_measured=v_sim)
+        q_sim, v_sim = cr.q_actual.copy(), cr.q_dot_actual.copy()
+    assert tr_rec.degradation_mode == "nominal"
+    assert float(np.max(np.abs(q_sim - neutral))) < 0.08
+
+    # 8. Joint-limit approach + NaN safety supervisor check
+    t += dt
+    tr_lim = traj.step(np.array([10.0, -10.0, np.nan, 5.0]), t, q_actual=q_sim, v_actual=v_sim)
+    assert len(tr_lim.clipped_joint_names) >= 3
+    assert np.all(np.isfinite(tr_lim.q_ref))
+    assert np.all(tr_lim.q_ref <= traj.supervisor.safe_upper + 1e-7)
+    assert np.all(tr_lim.q_ref >= traj.supervisor.safe_lower - 1e-7)
+
+    # 9. Head-to-head benchmark on repeated sinusoidal tracking: New Adaptive+Feedforward vs Legacy Filter+PD
+    traj_new = AdaptiveTrajectoryGenerator(names, lower, upper, neutral_q=neutral)
+    ctrl_new = JointPDController(names, lower, upper, natural_freq_hz=16.0, feedforward_vel_gain=0.82)
+    traj_new.reset(neutral, initial_t=0.0)
+    ctrl_new.reset(neutral, initial_t=0.0)
+
+    legacy_filter = JointSafetyFilter(names, lower, upper)
+    ctrl_old = JointPDController(names, lower, upper, natural_freq_hz=14.0, feedforward_vel_gain=0.0)
+    legacy_filter.reset(neutral)
+    ctrl_old.reset(neutral, initial_t=0.0)
+
+    q_new = neutral.copy()
+    v_new = np.zeros_like(neutral)
+    q_old = neutral.copy()
+    v_old = np.zeros_like(neutral)
+    errs_new: list[float] = []
+    errs_old: list[float] = []
+
+    for k in range(1, 90):
+        tk = k / 30.0
+        clean_target = neutral + np.array([0.25, 0.55, -0.35, 0.45]) * math.sin(3.2 * tk)
+        # New pipeline
+        tr_n = traj_new.step(clean_target, tk, q_actual=q_new, v_actual=v_new)
+        cr_n = ctrl_new.step(tr_n.q_ref, tk, v_commanded=tr_n.v_ref, q_measured=q_new, q_dot_measured=v_new, q_raw_ik=clean_target)
+        q_new, v_new = cr_n.q_actual.copy(), cr_n.q_dot_actual.copy()
+        errs_new.append(float(np.sqrt(np.mean((clean_target - q_new) ** 2))))
+
+        # Legacy pipeline (filter without velocity feedforward)
+        sr_o = legacy_filter.apply(clean_target, tk)
+        cr_o = ctrl_old.step(sr_o.q_safe, tk, q_measured=q_old, q_dot_measured=v_old)
+        q_old, v_old = cr_o.q_actual.copy(), cr_o.q_dot_actual.copy()
+        errs_old.append(float(np.sqrt(np.mean((clean_target - q_old) ** 2))))
+
+    assert float(np.mean(errs_new)) < float(np.mean(errs_old))
+

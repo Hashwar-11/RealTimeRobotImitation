@@ -283,11 +283,23 @@ class UnitreeG1Simulator:
         """Returns the actual robot joint positions currently in MuJoCo `data.qpos`."""
         return self.data.qpos[qpos_indices].copy()
 
+    def get_controlled_qvel(self, qpos_indices: np.ndarray) -> np.ndarray:
+        """Returns the actual robot joint velocities currently in MuJoCo `data.qvel`."""
+        # Freejoint uses 7 qpos slots and 6 qvel DOF slots -> dof_adr = qpos_adr - 1
+        dof_indices = np.maximum(np.asarray(qpos_indices, dtype=np.int32) - 1, 0)
+        return self.data.qvel[dof_indices].copy()
+
+    def get_controlled_state(self, qpos_indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Returns `(q_actual, q_dot_actual)` from MuJoCo `data.qpos` and `data.qvel`."""
+        return self.get_controlled_qpos(qpos_indices), self.get_controlled_qvel(qpos_indices)
+
     def apply_controlled_joints(
         self,
         qpos_indices: np.ndarray,
         q_values: np.ndarray,
         *,
+        q_dot_values: np.ndarray | None = None,
+        ctrl_targets: np.ndarray | None = None,
         lower_body_qpos_indices: np.ndarray | None = None,
         lower_body_q_values: np.ndarray | None = None,
         pelvis_z_offset: float = 0.0,
@@ -296,16 +308,21 @@ class UnitreeG1Simulator:
         right_grip_ratio: float = 0.0,
         dt: float = 1.0 / 30.0,
     ) -> HandForceTelemetry:
-        """Applies controller joint positions to the welded standing base, runs collision detection, and updates telemetry."""
+        """Applies controller joint positions and velocities to the welded standing base, updates actuators, and runs collision detection."""
         self.data.qpos[:] = self._base_qpos
         self.data.qpos[qpos_indices] = q_values
         self.data.qvel[:] = 0.0
-        # Populate actuator ctrl array to keep MuJoCo actuator targets synchronized with q_values
-        for idx, q_val in zip(qpos_indices, q_values):
-            # In g1_with_revo_hands.xml, freejoint takes 7 qpos slots, so joint qpos_adr - 7 maps to dof/actuator
+        if q_dot_values is not None:
+            dof_indices = np.maximum(np.asarray(qpos_indices, dtype=np.int32) - 1, 0)
+            self.data.qvel[dof_indices] = np.asarray(q_dot_values, dtype=np.float64)
+
+        # Populate actuator ctrl array to keep MuJoCo `<position>` actuator targets synchronized
+        ctrl_arr = q_values if ctrl_targets is None else np.asarray(ctrl_targets, dtype=np.float64)
+        for idx, c_val in zip(qpos_indices, ctrl_arr):
+            # In g1_with_revo_hands.xml, freejoint takes 7 qpos slots, so joint qpos_adr - 7 maps to actuator index
             act_idx = int(idx) - 7
             if 0 <= act_idx < self.model.nu:
-                self.data.ctrl[act_idx] = float(q_val)
+                self.data.ctrl[act_idx] = float(c_val)
 
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_comPos(self.model, self.data)
