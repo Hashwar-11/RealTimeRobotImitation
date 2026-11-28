@@ -62,9 +62,10 @@ Live Webcam / Phone USB or IP Camera / Video File / Recorded .npz Episode Replay
    └── Optional Binocular Egocentric Stereo Head Cameras (ego_left_cam | ego_right_cam PIP view)
   │
   ▼
-6. Automated Reliability Benchmarking & Structured Demonstration Dataset Pipeline
+6. Automated Reliability Benchmarking, Dataset Curation & Readiness Analytics
    ├── src/imitation/benchmark.py          : 15-scenario deterministic motion reliability benchmark (JSON/CSV/MD)
-   ├── src/imitation/dataset.py            : Schema v2.0 validator, explainable quality assessor, manifest & curated export
+   ├── src/imitation/dataset.py            : Hardened Schema v2.0 validator, 4-pillar quality assessor & atomic staging export
+   ├── src/imitation/analytics.py          : Dataset Readiness Audit, duplicate clustering, leakage-free splitting & 6-panel dashboard
    ├── src/imitation/metrics.py            : Lifecycle TrajectoryRecorder (start/pause/resume/stop/save/discard) & 6-panel plots
    ├── src/imitation/imitation_learning.py : Supervised Behavioral Cloning (Linear Ridge baseline + 2-Layer ReLU MLP)
    └── src/imitation/rl_env.py             : Gymnasium-compatible HumanoidImitationRLEnv with decomposed rewards
@@ -135,6 +136,16 @@ uv run humanoid-imitate \
   --benchmark-report outputs/motion_reliability_benchmark.md
 ```
 
+### 6. Run Dataset Readiness Audit & Demonstration Analytics (Inventory, Diversity, Duplicates, Leakage-Free Splits)
+```bash
+uv run humanoid-imitate \
+  --analyze-dataset outputs/demo_dataset_curated \
+  --readiness-json outputs/curated_readiness_report.json \
+  --readiness-report outputs/curated_readiness_report.md \
+  --split-manifest outputs/curated_split_manifest.json \
+  --readiness-plot outputs/curated_readiness_dashboard.png
+```
+
 ### Interactive Keyboard Controls (Including Recording Lifecycle)
 | Key | Action |
 |---|---|
@@ -167,7 +178,35 @@ Each episode saved by `TrajectoryRecorder` (`.npz` + `.meta.json` sidecar) adher
 Episodes are scored (`0–100`) across 5 weighted dimensions:
 - **Perception Confidence (`20%`)**, **Completeness (`25%`)**, **Tracking Accuracy (`25%`)**, **Motion Smoothness (`15%`)**, and **Safety & Consistency (`15%`)**.
 - Any critical failure (schema validation error, non-finite joint value, `< 10` frames, `valid_sample_ratio < 0.55`, or `tracking_rmse > 0.12 rad`) immediately classifies the episode as **`rejected`** so high sub-scores never mask critical defects.
-- `DemonstrationDatasetManager.export_accepted_dataset()` exports only validated, `accepted` episodes into a deterministic `consolidated_dataset.npz` (with `episode_boundaries` index slices) and `export_manifest.json` with SHA-256 checksums.
+- `DemonstrationDatasetManager.export_accepted_dataset()` builds exports inside an isolated staging directory, verifies source and destination SHA-256 checksums, and atomically publishes only validated, `accepted` episodes into `consolidated_dataset.npz` (with `episode_boundaries` index slices) and `export_manifest.json`.
+
+---
+
+## Dataset Readiness Audit & Demonstration Analytics Report (`src/imitation/analytics.py`)
+
+Before training a Behavioral Cloning policy, `uv run humanoid-imitate --analyze-dataset <path>` audits the collected dataset across 6 orthogonal readiness dimensions (`ReadinessThresholds` engineering heuristics), performs SHA-256 and 64-step resampled trajectory near-duplicate clustering, generates a leakage-free episode-level `train / val / test` split manifest, and renders a 6-panel visual analytics dashboard.
+
+### 1. Curated Schema v2.0 Export Audit (`outputs/demo_dataset_curated`)
+- **Generated Artifacts:** [outputs/curated_readiness_report.md](outputs/curated_readiness_report.md), [outputs/curated_readiness_report.json](outputs/curated_readiness_report.json), [outputs/curated_split_manifest.json](outputs/curated_split_manifest.json), [outputs/curated_readiness_dashboard.png](outputs/curated_readiness_dashboard.png)
+- **Overall Readiness Verdict:** **`INSUFFICIENT_DATA`** (Single episode cannot populate disjoint 3-way train/val/test partitions)
+
+| Readiness Dimension | Status | Measured Value | Heuristic Threshold | Audit Finding |
+|---|---|---|---|---|
+| `dataset_size_unique_episodes` | **INSUFFICIENT** | `1` unique accepted episode (`1` file) | `ready >= 10`, `limited >= 3` | Minimum 3 unique clusters required for disjoint train/val/test partitions |
+| `demonstration_duration_and_frames` | **INSUFFICIENT** | `5.52 s` (`139` valid frames) | `ready >= 45s / 1000f`, `limited >= 10s / 250f` | Below 10.0s / 250-frame minimum for a multi-episode baseline |
+| `signal_completeness_and_integrity` | **READY** | `100.0%` control/sim completeness, `0` corruptions | `0` corruptions, `ready >= 95%` | All 24 control/kinematic/force signals 100% finite; missing hands (`40.3%` L, `14.4%` R) cleanly masked by `hand_scores` |
+| `joint_coverage_and_motion_diversity` | **LIMITED** | `39 / 39` active joints (`100.0%`), `40.6%` mean limit utilization, `702` reversals | `active_fraction >= 35%` | All 39 joints achieve $\text{ROM} \ge 0.05\text{ rad}$, but `1` joint (`waist_roll_joint`, $\text{std} = 0.0132\text{ rad}$) has low variation due to off-screen hip lock |
+| `temporal_and_state_action_alignment` | **READY** | Nominal `25.00 FPS` (`dt = 40.00 ± 0.00 ms`), `0` sync anomalies | `0` monotonic/dup/drift anomalies, verified causal chain | Presentation timeline (`timestamps`) separated from CPU wall-clock (`control_timestamps`, mean `67.91 ms`); `Ref->Actual` mean lag `0.0112 rad` |
+| `duplicate_contamination_and_split_feasibility` | **INSUFFICIENT** | `1` unique cluster, `0.0%` contamination, `split_feasible = False` | `>= 3` unique clusters, `0` cross-partition leakage | Preserves episode in `train` (`139` frames) with `0` leakage, but flags 3-way holdout split as infeasible |
+
+### 2. Full `outputs/` Directory Audit (Raw + Managed + Curated Files)
+- **Generated Artifacts:** [outputs/all_outputs_readiness_report.md](outputs/all_outputs_readiness_report.md), [outputs/all_outputs_readiness_report.json](outputs/all_outputs_readiness_report.json), [outputs/all_outputs_split_manifest.json](outputs/all_outputs_split_manifest.json), [outputs/all_outputs_readiness_dashboard.png](outputs/all_outputs_readiness_dashboard.png)
+- **Exact Duplicate Contamination Detected (`50.0%`):** Found `4` episode `.npz` files (`89.17 s`, `1,733` frames), but cryptographic SHA-256 and trajectory-content hashing identified that **3 of the 4 files are exact duplicates** of the same `input1.mp4` demonstration (`outputs/input1_traj.npz`, `outputs/demo_dataset/episodes/ep_20261128_131346_dfd312.npz`, and `outputs/demo_dataset_curated/episodes/ep_20261128_131346_dfd312.npz`), reducing the dataset to **`2` unique demonstrations** (`78.13 s`, `1,455` unique frames).
+- **Legacy Schema v1.0 Incompatibility Detected:** The second unique recording (`outputs/trajectory_20261126_180138.npz`, `1,316` frames, `72.61 s`) was recorded under legacy **Schema v1.0** (`schema_version_distribution = {'2.0': 3, '1.0': 1}`), which lacks `q_ref`, `v_ref`, `a_ref`, `j_ref`, `q_ctrl_cmd`, `control_timestamps`, and `frame_indices` (`same_step_causal_chain_verified = False`, `440` irregular wall-clock intervals, `14` dropped frame intervals).
+- **Recommended Next Steps Before BC Training:**
+  1. Collect at least **9 additional distinct Schema v2.0 demonstrations** (`~40–60 s` of accepted motion) so `DemonstrationDatasetManager` exports $\ge 10$ unique clusters for a leakage-free `70 / 15 / 15` train/val/test split.
+  2. Do not mix legacy Schema v1.0 files (`trajectory_20261126_180138.npz`) with Schema v2.0 episodes, or upgrade them by replaying through `--replay-episode`.
+  3. Either record full-torso demonstrations where hips are visible to exercise `waist_roll_joint`, or freeze/mask `waist_roll_joint` during upper-body BC policy training.
 
 ---
 

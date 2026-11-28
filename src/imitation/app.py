@@ -16,6 +16,7 @@ import time
 import cv2
 import numpy as np
 
+from imitation.analytics import analyze_dataset_readiness, format_readiness_report_markdown
 from imitation.benchmark import format_benchmark_report_text, run_motion_reliability_benchmark
 from imitation.controller import JointPDController
 from imitation.dataset import DemonstrationDatasetManager, DemonstrationQualityAssessor, EpisodeValidator
@@ -234,6 +235,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicitly authorize replacing an existing `--export-dataset` directory.",
     )
     parser.add_argument(
+        "--analyze-dataset",
+        type=Path,
+        default=None,
+        help="Run Dataset Readiness Audit & Demonstration Analytics on a dataset directory or episode `.npz`.",
+    )
+    parser.add_argument(
+        "--readiness-json",
+        type=Path,
+        default=None,
+        help="Optional path to export Dataset Readiness Audit report as JSON.",
+    )
+    parser.add_argument(
+        "--readiness-report",
+        type=Path,
+        default=None,
+        help="Optional path to export Dataset Readiness Audit report as Markdown.",
+    )
+    parser.add_argument(
+        "--split-manifest",
+        type=Path,
+        default=None,
+        help="Optional path to export leakage-free train/val/test episode split manifest as JSON.",
+    )
+    parser.add_argument(
+        "--readiness-plot",
+        type=Path,
+        default=None,
+        help="Optional path to save the 6-panel Dataset Readiness & Demonstration Analytics PNG dashboard.",
+    )
+    parser.add_argument(
         "--ego-pip",
         action="store_true",
         help="Show the binocular egocentric head-camera Picture-in-Picture overlay (or press 'e' live).",
@@ -316,6 +347,30 @@ def main(argv: list[str] | None = None) -> int:
         ik_iterations=12,
         mirror_robot=not args.no_mirror_robot,
     )
+
+    if args.analyze_dataset is not None:
+        out_r_json = args.readiness_json or (PROJECT_ROOT / "outputs" / "dataset_readiness_report.json")
+        out_r_md = args.readiness_report or (PROJECT_ROOT / "outputs" / "dataset_readiness_report.md")
+        out_split = args.split_manifest or (PROJECT_ROOT / "outputs" / "dataset_split_manifest.json")
+        out_plot = args.readiness_plot or (PROJECT_ROOT / "outputs" / "dataset_readiness_dashboard.png")
+        audit_rep = analyze_dataset_readiness(
+            args.analyze_dataset,
+            joint_names=retargeter.joint_names,
+            lower_limits=retargeter.lower_limits,
+            upper_limits=retargeter.upper_limits,
+            seed=42,
+            output_json=out_r_json,
+            output_md=out_r_md,
+            output_split_json=out_split,
+            output_plot_png=out_plot,
+        )
+        print(format_readiness_report_markdown(audit_rep))
+        print(f"[Saved Readiness JSON]      {out_r_json}")
+        print(f"[Saved Readiness Markdown]  {out_r_md}")
+        print(f"[Saved Split Manifest JSON] {out_split}")
+        print(f"[Saved Readiness Dashboard] {out_plot}")
+        sim.close()
+        return 0
 
     if args.train_bc:
         out_bc = args.bc_policy or (PROJECT_ROOT / "outputs" / "bc_policy.npz")

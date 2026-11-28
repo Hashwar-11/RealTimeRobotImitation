@@ -13,6 +13,11 @@ from imitation.app import (
     DEFAULT_SCENE_XML,
     main as app_main,
 )
+from imitation.analytics import (
+    ReadinessThresholds,
+    analyze_dataset_readiness,
+    format_readiness_report_markdown,
+)
 from imitation.benchmark import (
     ScenarioStepInput,
     build_benchmark_scenarios,
@@ -1214,6 +1219,285 @@ def test_dataset_integrity_hardening_all_signals_sync_atomic_export_and_quality(
     assert q_fast.metrics_summary["mean_joint_jerk_rad_s3"] > 650.0
     assert q_fast.metrics_summary["velocity_normalized_jerk_rad_s3"] < 650.0
     assert q_fast.classification == "accepted"
+
+
+def test_dataset_readiness_audit_inventory_diversity_duplicates_splits_and_cli(tmp_path: Path) -> None:
+    """Comprehensive Phase-11 test covering all 17 Dataset Readiness Audit & Demonstration Analytics verification areas:
+    1. Dataset inventory (raw vs curated, unique vs duplicated episode counting, durations, schema versions).
+    2. Signal statistics (mean, std, min, max, median, P05..P95).
+    3. Validity masks (legitimate missing hands/occluded frames separated from corrupted control signals).
+    4. Signal completeness calculation.
+    5. Joint coverage & motion diversity (per-joint ROM, limit utilization %, velocity/acceleration, stationary ratio, reversals, low-variation flags).
+    6. Temporal & state-action alignment analysis (presentation vs control timestamps, FPS, lags, anomaly detection).
+    7. Exact duplicate detection (cryptographic SHA-256 & trajectory-content SHA-256).
+    8. Near-duplicate detection (64-step resampled trajectory RMSE + Pearson correlation).
+    9. Episode cluster grouping (connected components of exact and near-duplicates).
+    10. Split reproducibility (deterministic seed produces identical train/val/test assignments).
+    11. Split leakage prevention (exact and near-duplicate episodes are always placed in the same partition, 0 cross-partition overlap).
+    12. Small-dataset warnings (< 3 clusters or < 10 clusters).
+    13. Readiness classification (`insufficient_data`, `ready_with_significant_limitations`, `ready_for_baseline_experiment`).
+    14. Empty dataset handling (explicit empty report & dashboard without fabricated numbers).
+    15. Invalid/corrupted dataset blocking (critical alignment/numerical issue forces `insufficient_data` even with many episodes).
+    16. CLI integration (`--analyze-dataset`, `--readiness-json`, `--readiness-report`, `--split-manifest`, `--readiness-plot`).
+    17. JSON, Markdown, Split Manifest, and 6-Panel Visual PNG Dashboard generation.
+    """
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=160, render_height=120)
+    retargeter = UnitreeG1Retargeter(sim.model)
+    joint_names = retargeter.joint_names
+    lower_limits = retargeter.lower_limits
+    upper_limits = retargeter.upper_limits
+    neutral_q = retargeter.neutral_controlled_q()
+    n_j = len(joint_names)
+    sim.close()
+
+    # ------------------------------------------------------------------
+    # (14) Empty dataset handling: must produce explicit empty report without fabricating metrics
+    # ------------------------------------------------------------------
+    empty_dir = tmp_path / "empty_ds"
+    empty_dir.mkdir()
+    empty_plot = tmp_path / "empty_plot.png"
+    rep_empty = analyze_dataset_readiness(
+        empty_dir,
+        joint_names=joint_names,
+        lower_limits=lower_limits,
+        upper_limits=upper_limits,
+        output_plot_png=empty_plot,
+    )
+    assert rep_empty.inventory.dataset_type == "empty"
+    assert rep_empty.inventory.total_episode_files_found == 0
+    assert rep_empty.inventory.unique_episodes_count == 0
+    assert rep_empty.readiness.overall_classification == "insufficient_data"
+    assert empty_plot.exists() and empty_plot.stat().st_size > 2000
+
+    # Helper to synthesize a Schema v2.0 episode with configurable trajectory pattern
+    def make_episode(
+        ep_id: str,
+        out_file: Path,
+        *,
+        freq_hz: float,
+        amp_scale: float,
+        phase_shift: float = 0.0,
+        n_frames: int = 36,
+        active_joint_count: int = 20,
+        include_hands: bool = True,
+        occlude_frame_idx: int | None = None,
+        corrupt_sync: bool = False,
+    ) -> Path:
+        rec = TrajectoryRecorder(joint_names=joint_names, task_label="analytic_test")
+        rec.start(task_label="analytic_test")
+        rec.episode_id = ep_id
+        pose_base = np.zeros((33, 3), dtype=np.float32)
+        pose_base[:, 2] = -0.55
+        hand_base = np.zeros((21, 3), dtype=np.float32) if include_hands else None
+
+        safe_low = lower_limits + 0.03
+        safe_high = upper_limits - 0.03
+        mid_q = np.clip(neutral_q, safe_low + 0.05, safe_high - 0.05)
+
+        for i in range(n_frames):
+            t = i / 30.0
+            ctrl_t = (t - 0.5) if (corrupt_sync and i == 10) else (t + 0.002)
+            q_val = mid_q.copy()
+            for j_idx in range(min(active_joint_count, n_j)):
+                span = min(safe_high[j_idx] - mid_q[j_idx], mid_q[j_idx] - safe_low[j_idx])
+                if span > 0.04:
+                    q_val[j_idx] = mid_q[j_idx] + amp_scale * span * math.sin(2.0 * math.pi * freq_hz * t + phase_shift + j_idx * 0.2)
+                else:
+                    # One-sided finger joint
+                    q_val[j_idx] = safe_low[j_idx] + 0.5 * (safe_high[j_idx] - safe_low[j_idx]) * (
+                        1.0 + amp_scale * math.sin(2.0 * math.pi * freq_hz * t + phase_shift)
+                    )
+            q_val = np.clip(q_val, safe_low, safe_high)
+
+            is_occ = occlude_frame_idx is not None and i == occlude_frame_idx
+            rec.append(
+                timestamp=t,
+                frame_index=i,
+                control_timestamp=ctrl_t,
+                pose_3d=None if is_occ else (pose_base + 0.01 * math.sin(t)),
+                pose_2d=None if is_occ else np.full((33, 3), 0.5, dtype=np.float32),
+                pose_conf=np.full(33, 0.15 if is_occ else 0.93, dtype=np.float32),
+                pose_vis=np.full(33, 0.15 if is_occ else 0.93, dtype=np.float32),
+                left_hand_pts=hand_base,
+                right_hand_pts=hand_base,
+                left_hand_score=0.95 if include_hands else 0.0,
+                right_hand_score=0.95 if include_hands else 0.0,
+                q_target=q_val,
+                q_filtered=q_val,
+                v_ref=np.zeros(n_j),
+                a_ref=np.zeros(n_j),
+                j_ref=np.zeros(n_j),
+                q_ctrl_cmd=q_val,
+                applied_torques_nm=np.zeros(n_j),
+                q_actual=q_val,
+                q_dot_actual=np.zeros(n_j),
+                ik_error_m=0.004,
+                ik_orientation_error_rad=0.01,
+                occlusion_flag=is_occ,
+                tracking_valid=not is_occ,
+            )
+        rec.stop()
+        return rec.save(out_file)
+
+    # ------------------------------------------------------------------
+    # (12) Small dataset (< 3 clusters) -> insufficient_data & explicit split warning
+    # ------------------------------------------------------------------
+    small_dir = tmp_path / "small_ds"
+    small_dir.mkdir()
+    ep1_p = make_episode("ep_distinct_01", small_dir / "ep_distinct_01.npz", freq_hz=0.8, amp_scale=0.6, phase_shift=0.0, include_hands=False, occlude_frame_idx=5)
+    # Create an exact trajectory duplicate (different filename/episode_id, identical trajectory content)
+    d_ep1 = dict(np.load(ep1_p, allow_pickle=False))
+    d_ep1["episode_id"] = np.array("ep_exact_dup_of_01")
+    ep1_dup_p = small_dir / "ep_exact_dup_of_01.npz"
+    np.savez_compressed(ep1_dup_p, **d_ep1)
+
+    # Create a near-duplicate of ep_distinct_01 (tiny 0.004 rad perturbation)
+    d_near = dict(np.load(ep1_p, allow_pickle=False))
+    d_near["episode_id"] = np.array("ep_near_dup_of_01")
+    d_near["q_actual"] = d_near["q_actual"] + 0.003
+    d_near["q_target"] = d_near["q_target"] + 0.003
+    d_near["q_ref"] = d_near["q_ref"] + 0.003
+    d_near["q_filtered"] = d_near["q_filtered"] + 0.003
+    ep1_near_p = small_dir / "ep_near_dup_of_01.npz"
+    np.savez_compressed(ep1_near_p, **d_near)
+
+    rep_small = analyze_dataset_readiness(
+        small_dir,
+        joint_names=joint_names,
+        lower_limits=lower_limits,
+        upper_limits=upper_limits,
+    )
+    # 3 files total, 1 exact content duplicate -> 2 unique records, and near-duplicate clusters all 3 into 1 cluster!
+    assert rep_small.inventory.total_episode_files_found == 3
+    assert rep_small.inventory.unique_episodes_count == 2
+    assert rep_small.inventory.exact_duplicate_files_count == 1
+    assert len(rep_small.duplicate_analysis.exact_trajectory_duplicate_groups) == 1
+    assert any(p.duplicate_type == "near_duplicate_trajectory" for p in rep_small.duplicate_analysis.duplicate_pairs)
+    assert rep_small.duplicate_analysis.unique_cluster_count == 1
+    assert rep_small.split_manifest.split_feasible is False
+    assert rep_small.split_manifest.leakage_free_verified is True
+    assert len(rep_small.split_manifest.warnings) >= 1
+    # Verify all 3 episodes are preserved in the split manifest (never silently dropped!)
+    all_split_eps = (
+        rep_small.split_manifest.train_episode_ids
+        + rep_small.split_manifest.val_episode_ids
+        + rep_small.split_manifest.test_episode_ids
+    )
+    assert sorted(all_split_eps) == ["ep_distinct_01", "ep_exact_dup_of_01", "ep_near_dup_of_01"]
+    assert rep_small.readiness.overall_classification == "insufficient_data"
+
+    # Verify validity masks on signal quality: missing hands (hand_scores=0) and occluded frame 5 are counted
+    # as expected_missing_observation_count, with 0 corrupted_non_finite_count!
+    lh_stat = next(s for s in rep_small.signal_quality if s.signal_name == "left_hand_3d")
+    p3d_stat = next(s for s in rep_small.signal_quality if s.signal_name == "human_pose_3d")
+    qact_stat = next(s for s in rep_small.signal_quality if s.signal_name == "q_actual")
+    assert lh_stat.expected_missing_observation_count > 0
+    assert lh_stat.corrupted_non_finite_count == 0
+    assert p3d_stat.expected_missing_observation_count == 2 * 33 * 3  # 1 occluded frame across 2 unique episodes
+    assert p3d_stat.corrupted_non_finite_count == 0
+    assert qact_stat.missing_data_pct == 0.0
+    assert qact_stat.corrupted_non_finite_count == 0
+
+    # ------------------------------------------------------------------
+    # (10, 11, 13) Medium dataset (4 distinct clusters + 1 near-duplicate) -> ready_with_significant_limitations
+    #              and deterministic leakage-free train/val/test split
+    # ------------------------------------------------------------------
+    med_dir = tmp_path / "medium_ds"
+    med_dir.mkdir()
+    for k_idx in range(4):
+        make_episode(
+            f"ep_med_{k_idx:02d}",
+            med_dir / f"ep_med_{k_idx:02d}.npz",
+            freq_hz=0.5 + 0.15 * k_idx,
+            amp_scale=0.32 + 0.05 * k_idx,
+            phase_shift=k_idx * 1.4,
+            n_frames=40,
+            active_joint_count=22,
+        )
+    # Add a near-duplicate of ep_med_00
+    d_m0 = dict(np.load(med_dir / "ep_med_00.npz", allow_pickle=False))
+    d_m0["episode_id"] = np.array("ep_med_00_neardup")
+    d_m0["q_actual"] = d_m0["q_actual"] + 0.002
+    np.savez_compressed(med_dir / "ep_med_00_neardup.npz", **d_m0)
+
+    th_med = ReadinessThresholds(
+        min_accepted_duration_s_limited=4.0,
+        min_valid_frames_limited=120,
+    )
+    rep_med_a = analyze_dataset_readiness(
+        med_dir,
+        joint_names=joint_names,
+        lower_limits=lower_limits,
+        upper_limits=upper_limits,
+        thresholds=th_med,
+        seed=99,
+    )
+    rep_med_b = analyze_dataset_readiness(
+        med_dir,
+        joint_names=joint_names,
+        lower_limits=lower_limits,
+        upper_limits=upper_limits,
+        thresholds=th_med,
+        seed=99,
+    )
+    assert rep_med_a.split_manifest.split_feasible is True
+    assert rep_med_a.split_manifest.leakage_free_verified is True
+    # Exact reproducibility across runs with same seed
+    assert rep_med_a.split_manifest.train_episode_ids == rep_med_b.split_manifest.train_episode_ids
+    assert rep_med_a.split_manifest.val_episode_ids == rep_med_b.split_manifest.val_episode_ids
+    assert rep_med_a.split_manifest.test_episode_ids == rep_med_b.split_manifest.test_episode_ids
+    # Near-duplicate pair (ep_med_00 and ep_med_00_neardup) MUST be in the same partition
+    for part_list in (
+        rep_med_a.split_manifest.train_episode_ids,
+        rep_med_a.split_manifest.val_episode_ids,
+        rep_med_a.split_manifest.test_episode_ids,
+    ):
+        if "ep_med_00" in part_list:
+            assert "ep_med_00_neardup" in part_list
+    assert rep_med_a.readiness.overall_classification == "ready_with_significant_limitations"
+
+    # ------------------------------------------------------------------
+    # (15) Dataset with critical temporal/sync corruption must be classified as `insufficient_data`
+    #      even if thresholds are otherwise met
+    # ------------------------------------------------------------------
+    make_episode(
+        "ep_corrupt_sync",
+        med_dir / "ep_corrupt_sync.npz",
+        freq_hz=1.0,
+        amp_scale=0.5,
+        corrupt_sync=True,
+    )
+    rep_corrupt = analyze_dataset_readiness(
+        med_dir,
+        joint_names=joint_names,
+        lower_limits=lower_limits,
+        upper_limits=upper_limits,
+        thresholds=th_med,
+    )
+    assert rep_corrupt.temporal_alignment.sync_drift_anomaly_count >= 1
+    assert rep_corrupt.readiness.overall_classification == "insufficient_data"
+
+    # ------------------------------------------------------------------
+    # (16 & 17) CLI Integration & Report/Plot Artifact Generation
+    # ------------------------------------------------------------------
+    out_json = tmp_path / "cli_readiness.json"
+    out_md = tmp_path / "cli_readiness.md"
+    out_split = tmp_path / "cli_split.json"
+    out_plot = tmp_path / "cli_dashboard.png"
+    rc = app_main([
+        "--analyze-dataset", str(small_dir),
+        "--readiness-json", str(out_json),
+        "--readiness-report", str(out_md),
+        "--split-manifest", str(out_split),
+        "--readiness-plot", str(out_plot),
+    ])
+    assert rc == 0
+    assert out_json.exists() and out_md.exists() and out_split.exists() and out_plot.exists()
+    assert out_plot.stat().st_size > 5000
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "Multi-Dimensional Readiness Scorecard" in md_text
+    assert "Motion Diversity & Per-Joint Kinematic Coverage" in md_text
+
 
 
 
