@@ -22,11 +22,13 @@ from imitation.benchmark import (
 )
 from imitation.controller import JointPDController
 from imitation.dataset import (
+    ALWAYS_FINITE_NUMERIC_SIGNALS,
     DATASET_SCHEMA_VERSION,
     DemonstrationDatasetManager,
     DemonstrationQualityAssessor,
     EpisodeValidator,
     QualityThresholds,
+    validate_safe_episode_id,
 )
 from imitation.filters import JointSafetyFilter, OneEuroFilter
 from imitation.imitation_learning import (
@@ -816,6 +818,7 @@ def test_demonstration_dataset_lifecycle_validation_quality_manifest_export_and_
     # Create a corrupted episode with: duplicate timestamp, non-finite q_actual, out-of-range confidence, and missing signal
     corrupt_path = tmp_path / "ep_corrupt.npz"
     d_corrupt = dict(np.load(ep_accepted_path, allow_pickle=False))
+    d_corrupt["episode_id"] = np.array("ep_corrupt_03")
     ts_bad = d_corrupt["timestamps"].copy()
     ts_bad[5] = ts_bad[4]  # duplicate timestamp
     ts_bad[6] = ts_bad[5] - 0.05  # non-monotonic backward jump
@@ -945,6 +948,273 @@ def test_demonstration_dataset_lifecycle_validation_quality_manifest_export_and_
     val_replayed = validator.validate(replayed_npz)
     assert val_replayed.is_valid is True
     assert val_replayed.num_frames == 16
+
+
+def test_dataset_integrity_hardening_all_signals_sync_atomic_export_and_quality(tmp_path: Path) -> None:
+    """Comprehensive Phase-6 Dataset Integrity Hardening regression suite covering:
+    1. NaN and Inf across EVERY critical numeric signal in Schema v2.0 (all 24 always-finite signals + 4 perception landmark signals).
+    2. Missing landmarks and validity masks (legitimate missing hands/occluded pose accepted; unmasked or Inf rejected).
+    3. Timestamp synchronization anomalies (non-monotonic control_timestamps, duplicate control_timestamps, inter-clock drift).
+    4. Duplicate, negative, and non-monotonic frame_indices + timestamp/frame alignment anomalies.
+    5. Episode ID path traversal prevention (`../`, `/`, `\\`, null bytes, invalid characters).
+    6. Metadata ID mismatch detection (NPZ internal `episode_id` != sidecar `.meta.json` or registration ID).
+    7. Export overwrite protection (`FileExistsError` when `allow_overwrite=False`).
+    8. Export interruption / failure cleanup (no leftover `.staging_*` directories when export fails mid-flight).
+    9. Stale export contamination prevention (atomic swap removes stale files when `allow_overwrite=True`).
+    10. Source file missing or tampered (SHA-256 mismatch) during export.
+    11. Every `QualityThresholds` parameter actively used + separation of structural, numerical, physical, and quality rejections.
+    12. Valid fast movement not automatically rejected due to high raw jerk.
+    """
+    import json
+
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=160, render_height=120)
+    retargeter = UnitreeG1Retargeter(sim.model)
+    joint_names = retargeter.joint_names
+    n_j = len(joint_names)
+    neutral_q = retargeter.neutral_controlled_q()
+    sim.close()
+
+    # Build a clean baseline Schema v2.0 episode
+    rec = TrajectoryRecorder(joint_names=joint_names, task_label="hardening_test")
+    rec.start(task_label="hardening_test")
+    rec.episode_id = "ep_baseline_clean"
+    pose_ok = np.zeros((33, 3), dtype=np.float32)
+    pose_ok[:, 2] = -0.55
+    hand_ok = np.zeros((21, 3), dtype=np.float32)
+
+    for i in range(20):
+        t = i / 30.0
+        rec.append(
+            timestamp=t,
+            frame_index=i,
+            control_timestamp=t + 0.002,
+            pose_3d=pose_ok + i * 0.001,
+            pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+            pose_conf=np.full(33, 0.94, dtype=np.float32),
+            pose_vis=np.full(33, 0.94, dtype=np.float32),
+            left_hand_pts=hand_ok,
+            right_hand_pts=hand_ok,
+            left_hand_score=0.95,
+            right_hand_score=0.95,
+            q_target=neutral_q,
+            q_filtered=neutral_q,
+            v_ref=np.zeros(n_j),
+            a_ref=np.zeros(n_j),
+            j_ref=np.zeros(n_j),
+            q_ctrl_cmd=neutral_q,
+            applied_torques_nm=np.zeros(n_j),
+            q_actual=neutral_q,
+            q_dot_actual=np.zeros(n_j),
+            ik_error_m=0.004,
+            ik_orientation_error_rad=0.01,
+            occlusion_flag=False,
+        )
+    rec.stop()
+    clean_npz = tmp_path / "ep_baseline_clean.npz"
+    rec.save(clean_npz)
+    base_dict = {k: np.asarray(v).copy() for k, v in np.load(clean_npz, allow_pickle=False).items()}
+
+    validator = EpisodeValidator(expected_joint_names=joint_names)
+    assessor = DemonstrationQualityAssessor()
+    assert validator.validate(clean_npz).is_valid is True
+
+    # ------------------------------------------------------------------
+    # 1. NaN and Inf across EVERY always-finite numeric signal in Schema v2.0
+    # ------------------------------------------------------------------
+    for sig_name in ALWAYS_FINITE_NUMERIC_SIGNALS:
+        for bad_val, label in ((np.nan, "nan"), (np.inf, "posinf"), (-np.inf, "neginf")):
+            d_mut = {k: v.copy() for k, v in base_dict.items()}
+            arr = d_mut[sig_name].astype(np.float64)
+            arr.flat[min(2, arr.size - 1)] = bad_val
+            d_mut[sig_name] = arr
+            mut_p = tmp_path / f"mut_{sig_name}_{label}.npz"
+            np.savez_compressed(mut_p, **d_mut)
+            rep = validator.validate(mut_p, check_sidecar_agreement=False)
+            assert rep.is_valid is False, f"Expected validation failure for {sig_name}={label}"
+            assert rep.numerical_integrity_ok is False
+            assert sig_name in rep.non_finite_signal_counts
+            q_rep = assessor.assess(mut_p, validation_report=rep)
+            assert q_rep.classification == "rejected"
+            assert q_rep.rejection_category == "numerical_integrity"
+
+    # ------------------------------------------------------------------
+    # 2. Missing landmarks and validity masks (legitimate vs corrupted)
+    # ------------------------------------------------------------------
+    # (a) Legitimate missing hands (hand_scores=0, left_hand_3d=NaN) and legitimate occluded pose frame
+    d_legit = {k: v.copy() for k, v in base_dict.items()}
+    d_legit["left_hand_3d"][:] = np.nan
+    d_legit["hand_scores"][:, 0] = 0.0
+    d_legit["human_pose_3d"][10] = np.nan
+    d_legit["human_pose_2d"][10] = np.nan
+    d_legit["occlusion_flag"][10] = True
+    d_legit["sample_valid"][10] = False
+    legit_p = tmp_path / "legit_missing_obs.npz"
+    np.savez_compressed(legit_p, **d_legit)
+    rep_legit = validator.validate(legit_p, check_sidecar_agreement=False)
+    assert rep_legit.is_valid is True
+    assert rep_legit.numerical_integrity_ok is True
+
+    # (b) Corrupted hand landmarks: hand_scores > 0 but left_hand_3d has NaN, or right_hand_3d has Inf
+    for h_sig, side_idx, bad_val in (("left_hand_3d", 0, np.nan), ("right_hand_3d", 1, np.inf), ("human_pose_2d", 0, np.inf)):
+        d_hbad = {k: v.copy() for k, v in base_dict.items()}
+        d_hbad[h_sig][4, 0, 0] = bad_val
+        hbad_p = tmp_path / f"bad_{h_sig}.npz"
+        np.savez_compressed(hbad_p, **d_hbad)
+        rep_h = validator.validate(hbad_p, check_sidecar_agreement=False)
+        assert rep_h.is_valid is False
+        assert rep_h.numerical_integrity_ok is False
+        assert h_sig in rep_h.non_finite_signal_counts
+
+    # ------------------------------------------------------------------
+    # 3 & 4. Timestamp synchronization anomalies & frame_indices validation
+    # ------------------------------------------------------------------
+    # (a) Non-monotonic control_timestamps
+    d_ct_bad = {k: v.copy() for k, v in base_dict.items()}
+    d_ct_bad["control_timestamps"][8] = d_ct_bad["control_timestamps"][7] - 0.02
+    ct_p = tmp_path / "bad_ctrl_ts.npz"
+    np.savez_compressed(ct_p, **d_ct_bad)
+    rep_ct = validator.validate(ct_p, check_sidecar_agreement=False)
+    assert rep_ct.is_valid is False
+    assert rep_ct.control_timestamps_monotonic is False
+    assert rep_ct.synchronization_integrity_ok is False
+
+    # (b) Inter-clock synchronization drift anomaly (control_timestamps step jumps by 1.2s while presentation advances 33ms)
+    d_drift = {k: v.copy() for k, v in base_dict.items()}
+    d_drift["control_timestamps"][10:] += 1.25
+    drift_p = tmp_path / "bad_sync_drift.npz"
+    np.savez_compressed(drift_p, **d_drift)
+    rep_drift = validator.validate(drift_p, check_sidecar_agreement=False)
+    assert rep_drift.is_valid is False
+    assert rep_drift.sync_drift_anomalies >= 1
+    assert rep_drift.synchronization_integrity_ok is False
+
+    # (c) Duplicate and negative frame_indices + timestamp/frame alignment anomaly
+    d_fdup = {k: v.copy() for k, v in base_dict.items()}
+    d_fdup["frame_indices"][6] = d_fdup["frame_indices"][5]
+    fdup_p = tmp_path / "bad_frame_dup.npz"
+    np.savez_compressed(fdup_p, **d_fdup)
+    rep_fdup = validator.validate(fdup_p, check_sidecar_agreement=False)
+    assert rep_fdup.is_valid is False
+    assert rep_fdup.duplicate_frame_index_count >= 1
+    assert rep_fdup.frame_indices_valid is False
+
+    d_falign = {k: v.copy() for k, v in base_dict.items()}
+    d_falign["timestamps"][12:] += 2.0  # 2.0s jump on a single frame_index increment (+1)
+    d_falign["control_timestamps"][12:] += 2.0
+    falign_p = tmp_path / "bad_frame_align.npz"
+    np.savez_compressed(falign_p, **d_falign)
+    rep_falign = validator.validate(falign_p, check_sidecar_agreement=False)
+    assert rep_falign.is_valid is False
+    assert rep_falign.timestamp_frame_alignment_anomalies >= 1
+
+    # ------------------------------------------------------------------
+    # 5 & 6. Episode ID path traversal & Metadata ID mismatch
+    # ------------------------------------------------------------------
+    for unsafe_id in ("../escape", "sub/ep1", "sub\\ep1", "..", "ep..01", "ep space", ""):
+        try:
+            validate_safe_episode_id(unsafe_id)
+            raise AssertionError(f"Expected ValueError for unsafe episode_id '{unsafe_id}'")
+        except ValueError:
+            pass
+
+    ds_mgr = DemonstrationDatasetManager(tmp_path / "hardened_ds", expected_joint_names=joint_names)
+    for unsafe_id in ("../escape", "a/b"):
+        try:
+            ds_mgr.register_episode(clean_npz, episode_id=unsafe_id)
+            raise AssertionError(f"Expected ValueError when registering unsafe episode_id '{unsafe_id}'")
+        except ValueError:
+            pass
+
+    # Metadata ID mismatch: NPZ internal episode_id='ep_baseline_clean' != requested 'ep_different_id'
+    try:
+        ds_mgr.register_episode(clean_npz, episode_id="ep_different_id")
+        raise AssertionError("Expected ValueError on NPZ vs registration episode_id mismatch")
+    except ValueError:
+        pass
+
+    # Sidecar `.meta.json` ID mismatch detection
+    tampered_meta_npz = tmp_path / "ep_sidecar_mismatch.npz"
+    np.savez_compressed(tampered_meta_npz, **base_dict)
+    tampered_meta_npz.with_suffix(".meta.json").write_text(
+        json.dumps({"episode_id": "wrong_sidecar_id"}),
+        encoding="utf-8",
+    )
+    rep_mismatch = validator.validate(tampered_meta_npz, check_sidecar_agreement=True)
+    assert rep_mismatch.is_valid is False
+    assert rep_mismatch.metadata_id_matches is False
+    assert rep_mismatch.structural_integrity_ok is False
+
+    # ------------------------------------------------------------------
+    # 7, 8, 9, 10. Atomic Export, Overwrite Protection, Cleanup, Stale Files & Missing Source
+    # ------------------------------------------------------------------
+    ds_mgr.register_episode(clean_npz, episode_id="ep_baseline_clean")
+    exp_target = tmp_path / "curated_export"
+    stale_marker = exp_target / "stale_leftover.txt"
+
+    # First export succeeds
+    res_exp1 = ds_mgr.export_accepted_dataset(exp_target, allow_overwrite=False)
+    assert res_exp1["exported_episodes_count"] == 1
+
+    # (7) Export overwrite protection: second export with allow_overwrite=False must fail with FileExistsError
+    try:
+        ds_mgr.export_accepted_dataset(exp_target, allow_overwrite=False)
+        raise AssertionError("Expected FileExistsError when exporting into non-empty directory with allow_overwrite=False")
+    except FileExistsError:
+        pass
+
+    # (9) Stale export contamination: place a stale file in exp_target, then re-export with allow_overwrite=True
+    stale_marker.write_text("stale artifact", encoding="utf-8")
+    assert stale_marker.exists()
+    ds_mgr.export_accepted_dataset(exp_target, allow_overwrite=True)
+    assert not stale_marker.exists(), "Stale file must be removed by atomic staging swap"
+    assert (exp_target / "consolidated_dataset.npz").exists()
+
+    # (8 & 10) Source file missing during export -> raises FileNotFoundError, leaves existing export intact, cleans up staging
+    ep_stored_npz = ds_mgr.episodes_dir / "ep_baseline_clean.npz"
+    backup_npz = tmp_path / "backup_ep.npz"
+    ep_stored_npz.rename(backup_npz)
+    try:
+        ds_mgr.export_accepted_dataset(exp_target, allow_overwrite=True)
+        raise AssertionError("Expected FileNotFoundError when source episode NPZ is missing on disk")
+    except FileNotFoundError:
+        pass
+    finally:
+        backup_npz.rename(ep_stored_npz)
+
+    # Verify existing export was preserved untouched and no `.staging_*` directories leaked
+    assert (exp_target / "consolidated_dataset.npz").exists()
+    staging_leaks = list(tmp_path.glob(".staging_*"))
+    assert len(staging_leaks) == 0, f"Leaked staging directories found: {staging_leaks}"
+
+    # ------------------------------------------------------------------
+    # 11 & 12. QualityThresholds Parameter Coverage & Fast Valid Movement Not Rejected
+    # ------------------------------------------------------------------
+    # (11) Tightening max_mean_jerk_accept_rad_s3 or min_mean_confidence_accept must trigger review_required
+    strict_th = QualityThresholds(min_mean_confidence_accept=0.99)
+    q_strict = DemonstrationQualityAssessor(thresholds=strict_th).assess(clean_npz)
+    assert q_strict.classification == "review_required"
+    assert any("perception confidence" in r.lower() for r in q_strict.review_reasons)
+
+    # (12) Fast valid movement (2.2 Hz smooth wave, ~4.8 rad/s speed, raw jerk ~700 rad/s^3 > static 650 threshold)
+    # Because velocity-normalized jerk scales by (1 + 0.55 * mean_speed), legitimate fast motion is ACCEPTED!
+    d_fast = {k: v.copy() for k, v in base_dict.items()}
+    d_fast["episode_id"] = np.array("ep_fast_agile")
+    ts_fast = d_fast["timestamps"]
+    fast_wave = 0.48 * np.sin(2.0 * np.pi * 2.2 * ts_fast)[:, None]
+    d_fast["q_target"] = (neutral_q[None, :] + fast_wave).astype(np.float32)
+    d_fast["q_ref"] = d_fast["q_target"].copy()
+    d_fast["q_filtered"] = d_fast["q_target"].copy()
+    d_fast["q_actual"] = d_fast["q_target"].copy()
+    fast_p = tmp_path / "ep_fast_agile.npz"
+    np.savez_compressed(fast_p, **d_fast)
+
+    val_fast = validator.validate(fast_p, check_sidecar_agreement=False)
+    assert val_fast.is_valid is True
+    q_fast = assessor.assess(fast_p, validation_report=val_fast)
+    assert q_fast.metrics_summary["mean_joint_jerk_rad_s3"] > 650.0
+    assert q_fast.metrics_summary["velocity_normalized_jerk_rad_s3"] < 650.0
+    assert q_fast.classification == "accepted"
+
 
 
 

@@ -1,0 +1,2245 @@
+diff --git a/README.md b/README.md
+index 4aca4b4..a4fdd88 100644
+--- a/README.md
++++ b/README.md
+@@ -1,8 +1,8 @@
+-# Real-Time Synchronous Humanoid Mimicking, Closed-Loop Control & Imitation Learning (Revo 5-Finger)
++# Real-Time Synchronous Humanoid Mimicking, Closed-Loop Control & Structured Demonstration Dataset Pipeline (Revo 5-Finger)
+ 
+-A modular, single-camera **Human-to-Humanoid Synchronous Motion Imitation, Closed-Loop Control, and Imitation Learning** pipeline targeting a **Revo 5-Finger Dexterous Humanoid (39 Upper-Body & Hand DoF + Welded Standing Base)** in **MuJoCo**.
++A modular, single-camera **Human-to-Humanoid Synchronous Motion Imitation, Feedback-Aware Closed-Loop Control, Automated Motion Reliability Benchmarking, and Versioned Demonstration Dataset Pipeline** targeting a **Revo 5-Finger Dexterous Humanoid (39 Upper-Body & Hand DoF + Welded Standing Base)** in **MuJoCo**.
+ 
+-Built to run at **real-time speeds (~57 ms total pipeline latency on CPU)** using a laptop webcam, USB/IP phone camera, or recorded video — featuring **uncertainty-aware 3D perception, body-frame task-space IK with singularity damping, C1 soft-deadband trajectory filtering, exact analytical critically-damped PD joint control, honest contact/grasp telemetry, offline episode replay, and Behavioral Cloning (BC) / Gymnasium RL foundations**.
++Built to run at **real-time speeds (~56 ms total pipeline latency on CPU)** using a laptop webcam, USB/IP phone camera, or recorded video — featuring **uncertainty-aware 3D perception, body-frame task-space IK with singularity damping, online jerk-constrained adaptive trajectory generation with an independent safety supervisor, feedback-aware PD + velocity-feedforward joint control, honest contact/grasp telemetry, a 15-scenario automated motion reliability benchmark, and a Schema v2.0 demonstration dataset & quality pipeline**.
+ 
+ ---
+ 
+@@ -12,12 +12,12 @@ Built to run at **real-time speeds (~57 ms total pipeline latency on CPU)** usin
+    Mirror a human operator's torso, shoulders, elbows, wrists, and all **5 fingers per hand** (`thumb`, `index`, `middle`, `ring`, `pinky`) synchronously in real time without shaking, phase lag, or predicting unperformed future moves.
+ 2. **Rock-Solid Standing & Uncertainty/Occlusion Immunity:**
+    Keep the humanoid 100% upright on a welded Option A standing base, while physiological velocity gating (`4.2 m/s`), online anatomical bone-length constraints ($\pm 20\%$), and smooth image-border confidence weighting prevent off-screen or occluded keypoints from corrupting robot commands.
+-3. **Strict Modular Separation of Concerns:**
+-   Decouple perception, retargeting, trajectory generation, closed-loop control, and MuJoCo physics execution so every stage exposes well-defined inputs/outputs and tracks desired (`q_target`), filtered (`q_filtered`), and actual achieved (`q_actual`) states independently.
++3. **Adaptive Trajectory Generation & Feedback-Aware Control:**
++   Maintain a continuous 3rd-order reference trajectory state `(q_ref, v_ref, a_ref, j_ref)`, classify genuine fast human motion vs. implausible target discontinuities, enforce independent position/velocity/acceleration/jerk/numerical safety bounds via `SafetySupervisor`, and track references with a MuJoCo-synchronized velocity-feedforward PD controller.
+ 4. **Honest Grasp, Impedance Proxy & MuJoCo Contact Telemetry:**
+    Clearly distinguish **kinematic grip closure ratios (`0%`–`100%`)**, **virtual spring-tendon impedance proxies (`N`)**, and **real simulated MuJoCo solver contact forces (`mj_collision` + `mj_contactForce`)**, plus opposing-thumb, grasp stability, and slip detection.
+-5. **Reproducible Evaluation, Offline Episode Replay & Imitation Learning:**
+-   Record validated `.npz` episodes with full perception/control telemetry, replay episodes offline without a camera, generate 4-panel trajectory audit plots (`Desired IK vs. Filtered vs. Actual Robot Joints`), train supervised **Behavioral Cloning (Linear Ridge + 2-Layer ReLU MLP)** policies, and expose a modular **Gymnasium RL environment**.
++5. **Structured Demonstration Dataset & Quality Pipeline (Schema v2.0):**
++   Capture 36 synchronized perception, IK, trajectory reference, controller command, and simulator measurement signals with a full recording lifecycle (`start`, `pause`, `resume`, `stop`, `save`, `discard`), strict schema validation, explainable quality scoring (`accepted`, `review_required`, `rejected`), multi-episode manifest curation, 6-panel replay plots, and reproducible ML-ready export.
+ 
+ ---
+ 
+@@ -29,7 +29,7 @@ Live Webcam / Phone USB or IP Camera / Video File / Recorded .npz Episode Replay
+   ▼
+ 1. Human Perception & State Estimation (src/imitation/perception.py)
+    ├── Contiguous downscaled RGB inference (256px width) + interleaved HandLandmarker stride
+-   ├── Exposes: 3D position, confidence, visibility, timestamp, tracking_valid, pose_uncertainty_m
++   ├── Exposes: 3D position, 2D normalized coords, confidence, visibility, timestamp, tracking_valid, pose_uncertainty_m
+    ├── Smooth C1 image-border confidence ramp + anatomical bone-length EMA clamping (±20%)
+    └── Physiological velocity outlier rejection (4.2 m/s body, 2.8 m/s fingers) + adaptive One-Euro
+   │
+@@ -42,60 +42,56 @@ Live Webcam / Phone USB or IP Camera / Video File / Recorded .npz Episode Replay
+    └── Revo 5-Finger Retargeting (22 DoF) with flexor tendon coupling & neighbor finger synergy
+   │
+   ▼
+-3. Trajectory Generation & C1 Safety Filter (src/imitation/filters.py)
+-   ├── Confidence-adaptive One-Euro joint filter (min_cutoff = 0.85 Hz, beta = 0.55)
+-   ├── C1-continuous soft-deadband shrinkage (0.008 rad micro-tremor suppression without staircase lag)
+-   └── Joint limit, velocity (8.0 rad/s), acceleration (60.0 rad/s²), and NaN/Inf sanitization
++3. Online Adaptive Trajectory Generator & Safety Supervisor (src/imitation/trajectory.py)
++   ├── Maintains continuous 3rd-order reference state (q_ref, v_ref, a_ref, j_ref) across variable dt
++   ├── Target discontinuity classifier: separates fast human motion/reversals from implausible jumps
++   ├── Two-stage confidence degradation: Stage A hold (≤0.5s) -> Stage B neutral_relax (>0.5s) -> smooth recovery ramp
++   └── Independent SafetySupervisor: lookahead braking envelope, vel/acc/jerk limits, anti-windup leash, NaN sanitization
+   │
+   ▼
+-4. Closed-Loop Analytical PD Joint Controller (src/imitation/controller.py)
+-   ├── Separates desired (q_target), filtered (q_filtered), and actual achieved (q_actual, q_dot_actual) states
+-   ├── Exact analytical matrix-exponential integration of critically-damped 2nd-order actuator dynamics
+-   │   (unconditionally stable for any dt > 0 and natural frequency ω, zero overshoot)
+-   └── Per-joint torque limit enforcement, saturation ratio tracking, and tracking RMSE telemetry
++4. Feedback-Aware Analytical PD + Velocity Feedforward Controller (src/imitation/controller.py)
++   ├── Retrieves actual simulated MuJoCo state (q_sim, q_dot_sim) via sim.get_controlled_state()
++   ├── Exact analytical critically-damped 2nd-order integration with velocity feedforward (feedforward_vel_gain=0.82)
++   └── Enforces MuJoCo actuator forcerange torque limits, saturation acceleration ceilings, and tracking RMSE telemetry
+   │
+   ▼
+ 5. MuJoCo Execution, Collision Inspection & Grasp Telemetry (src/imitation/sim.py)
+    ├── Option A Welded Standing Base (pelvis & legs locked upright at z = 0.793 m; zero collapse/drift)
+    ├── Real MuJoCo collision inspection (mj_collision + mj_contactForce) & self-collision counting
+    ├── Separated grasp metrics: kinematic grip ratio, virtual impedance proxy (N), simulated contact force (N)
+-   ├── Opposing-thumb detection, temporal grasp stability counter, and slip detection
+    └── Optional Binocular Egocentric Stereo Head Cameras (ego_left_cam | ego_right_cam PIP view)
+   │
+   ▼
+-6. Quantitative Evaluation, Episode Replay & Imitation Learning
+-   ├── src/imitation/metrics.py            : Per-stage latencies, RMSE, jitter, jerk, 4-panel trajectory plots, .npz validation
++6. Automated Reliability Benchmarking & Structured Demonstration Dataset Pipeline
++   ├── src/imitation/benchmark.py          : 15-scenario deterministic motion reliability benchmark (JSON/CSV/MD)
++   ├── src/imitation/dataset.py            : Schema v2.0 validator, explainable quality assessor, manifest & curated export
++   ├── src/imitation/metrics.py            : Lifecycle TrajectoryRecorder (start/pause/resume/stop/save/discard) & 6-panel plots
+    ├── src/imitation/imitation_learning.py : Supervised Behavioral Cloning (Linear Ridge baseline + 2-Layer ReLU MLP)
+    └── src/imitation/rl_env.py             : Gymnasium-compatible HumanoidImitationRLEnv with decomposed rewards
+ ```
+ 
+ ---
+ 
+-## Controlled Humanoid Joints (39 Upper-Body & Hand DoF + Welded Standing Base)
++## Reproducible Benchmark Results
+ 
+-| Group | DoF | Joint Names |
+-|---|---|---|
+-| **Standing Base & Legs** | Locked | Welded upright standing keyframe (`pelvis` at `z = 0.793 m`, 12 leg joints locked) |
+-| **Waist / Torso** | 3 DoF | `waist_yaw_joint`, `waist_roll_joint`, `waist_pitch_joint` |
+-| **Arms & Wrists** | 14 DoF | Bilateral `shoulder_pitch`, `shoulder_roll`, `shoulder_yaw`, `elbow`, `wrist_roll`, `wrist_pitch`, `wrist_yaw` |
+-| **Revo 5-Finger Hands** | 22 DoF | Bilateral `thumb_0/1/2` (3 DoF), `index_0/1` (2 DoF), `middle_0/1` (2 DoF), `ring_0/1` (2 DoF), `pinky_0/1` (2 DoF) |
+-
+----
+-
+-## Reproducible Benchmark Results (`Videos/input1.mp4`, 139 Frames on CPU)
+-
+-Measured via deterministic video playback (`uv run humanoid-imitate --video Videos/input1.mp4 --headless`):
++### A. End-to-End Video Demonstration & Dataset Curation (`Videos/input1.mp4`, 139 Frames)
+ 
+ | Metric | Measured Value | Notes |
+ |---|---|---|
+-| **Frames Processed** | `139` (`100%` valid) | True video presentation timestamps (`dt = 40.0 ms` @ 25 FPS) |
+-| **End-to-End Pipeline Latency** | `57.50 ms` | Includes MediaPipe Pose + Hand, DLS IK, Controller, MuJoCo & HUD render |
++| **Frames Processed** | `139` (`5.52 s` @ 25 FPS) | True video presentation timestamps (`dt = 40.0 ms`) |
++| **End-to-End Pipeline Latency** | `56.37 ms` | MediaPipe Pose + Hand, DLS IK, Adaptive Traj, Controller, MuJoCo & HUD |
+ | **Bilateral Wrist IK Position Error** | `0.49 cm` (`0.0049 m`) | Task-space damped least-squares IK with singularity damping |
+-| **Controller Tracking RMSE (`q_filtered` vs `q_actual`)** | `0.0021 rad` | Exact analytical critically-damped 2nd-order PD integration |
+-| **Stationary Jitter (Joint Velocity Std)** | `0.00291 rad` | C1 soft-deadband (`0.008 rad`) + confidence-adaptive One-Euro filter |
+-| **Average Joint Jerk** | `104.10 rad/s³` | Eliminated explicit-Euler oscillation and wall-clock `dt` distortion |
+-| **Kinematic Feasibility Rate** | `100.0 %` | Zero joint-limit violations across all 39 DoF |
+-| **Supervised BC Validation (`Linear Ridge` / `2-Layer MLP`)** | `0.0486 rad` / `0.0447 rad` | Outperforms noisy raw frame-by-frame IK (`0.1330 rad` vs smooth target) |
++| **Reference $\to$ Actual Tracking RMSE (`q_ref` vs `q_actual`)** | `0.0071 rad` | Feedback-aware analytical PD + velocity feedforward (`ff=0.82`) |
++| **Raw IK $\to$ Actual Tracking RMSE (`q_target` vs `q_actual`)** | `0.0684 rad` | **`-32.7%` lower tracking lag** than legacy double-filtered pipeline |
++| **Peak Joint Tracking Error** | `0.0918 rad` | Frame-0 pose initialization eliminates artificial startup jump |
++| **Stationary Jitter** | `0.00249 rad` | C1 soft-deadband (`0.0035 rad`) around continuous `q_ref` |
++| **Actuator Torque Saturation Rate** | `7.82 %` | **`-43.3%` lower saturation** than legacy pipeline (`13.80%`) |
++| **Episode Validation & Quality Score** | **`VALID` / `ACCEPTED` (`90.9 / 100`)** | Schema v2.0, `100%` completeness, `0` errors, exported to curated bundle |
++
++### B. 15-Scenario Automated Motion Reliability Benchmark (`seed=42`, No Webcam Required)
++Executed via `uv run humanoid-imitate --run-benchmark`:
++- **Current Controller (`AdaptiveTrajectoryGenerator + FF-PD`):** **`15 / 15 PASSED` (`100.0%`)**, Mean Target$\to$Sim RMS `0.0295 rad`, Mean Ref$\to$Sim RMS `0.0026 rad`, **`0` position / velocity / acceleration / jerk / numerical violations**, `52` implausible target jumps rejected, `3/3` injected `NaN/Inf/IK` faults caught, `< 0.65 ms` median control step time.
++- **Baseline Controller (`JointSafetyFilter + No-FF PD`):** `5 / 15 PASSED` (`33.3%`), Mean Target$\to$Sim RMS `0.0545 rad`, `27` velocity violations, `98` acceleration violations, `0` target jump rejections.
+ 
+ ---
+ 
+@@ -106,40 +102,31 @@ Measured via deterministic video playback (`uv run humanoid-imitate --video Vide
+ uv run humanoid-imitate
+ ```
+ 
+-### 2. Connect Your Smartphone Camera (USB or Wi-Fi IP Stream)
+-* **Android 14+ USB Webcam / V4L2 Loopback:**
+-  ```bash
+-  uv run humanoid-imitate --camera 2
+-  ```
+-* **IP Webcam / DroidCam App:**
+-  ```bash
+-  uv run humanoid-imitate --video http://192.168.1.5:8080/video
+-  ```
+-
+-### 3. Run on Video, Export Validated `.npz` Episode & Generate 4-Panel Audit Plot
++### 2. Record, Validate, Quality-Score & Export a Curated Demonstration Dataset
+ ```bash
+ uv run humanoid-imitate \
+   --video Videos/input1.mp4 \
+-  --output-video outputs/input1_retargeted.mp4 \
++  --headless \
++  --task-label "bimanual_upper_body_imitation" \
+   --save-trajectory outputs/input1_traj.npz \
+-  --plot-trajectory outputs/trajectory_audit_plot.png
++  --plot-trajectory outputs/trajectory_audit_plot.png \
++  --dataset-dir outputs/demo_dataset \
++  --export-dataset outputs/demo_dataset_curated
+ ```
+ 
+-### 4. Offline Episode Replay (Debug Retargeting & Control Without a Camera)
++### 3. Validate & Quality-Score an Existing Episode File
+ ```bash
+-uv run humanoid-imitate \
+-  --replay-episode outputs/input1_traj.npz \
+-  --plot-trajectory outputs/replay_audit_plot.png
++uv run humanoid-imitate --validate-episode outputs/input1_traj.npz
+ ```
+ 
+-### 5. Train & Evaluate Supervised Behavioral Cloning (BC) Policy
++### 4. Offline Episode Replay (Reproduce Saved Trajectories Without a Camera)
+ ```bash
+ uv run humanoid-imitate \
+-  --train-bc outputs/input1_traj.npz \
+-  --bc-policy outputs/bc_policy.npz
++  --replay-episode outputs/input1_traj.npz \
++  --plot-trajectory outputs/replay_audit_plot.png
+ ```
+ 
+-### 6. Run the 15-Scenario Automated Motion Reliability Benchmark (No Webcam Required)
++### 5. Run the 15-Scenario Automated Motion Reliability Benchmark
+ ```bash
+ uv run humanoid-imitate \
+   --run-benchmark \
+@@ -148,41 +135,51 @@ uv run humanoid-imitate \
+   --benchmark-report outputs/motion_reliability_benchmark.md
+ ```
+ 
+-### Interactive Keyboard Controls
++### Interactive Keyboard Controls (Including Recording Lifecycle)
+ | Key | Action |
+ |---|---|
+ | `c` | Cycle 3D MuJoCo camera viewpoint (`front_34`, `front`, `closeup_upper`, `side`) |
+ | `m` | Toggle **Mirror Mode** vs. **Anatomical Mode** |
+ | `e` | Toggle **Binocular Egocentric Stereo Head-Camera PIP** overlay (`L \| R`) |
+-| `r` | Start / stop recording `.npz` episode dataset |
++| `r` | **Start / Stop & Save** demonstration episode recording (`.npz` + `.meta.json`) |
++| `p` | **Pause / Resume** active episode recording (increments `paused_segments_count`) |
++| `x` | **Discard** active episode recording without writing to disk |
+ | `q` / `ESC` | Quit and print quantitative session evaluation summary |
+ 
+ ---
+ 
+-## Synchronized `.npz` Episode Schema
+-
+-Each `.npz` file saved via `r` or `--save-trajectory` is automatically validated by `TrajectoryRecorder.validate_episode()` and contains:
+-* `timestamps` — `(N,)` monotonic presentation timestamps in seconds
+-* `sample_valid` — `(N,)` boolean validity mask (rejects corrupted/occluded frames during BC training)
+-* `human_pose_3d` — `(N, 33, 3)` filtered 3D human body keypoints in meters
+-* `human_pose_vis` — `(N, 33)` per-landmark effective confidence in `[0, 1]`
+-* `left_hand_3d`, `right_hand_3d` — `(N, 21, 3)` 3D hand landmarks in meters
+-* `q_target` — `(N, 39)` desired raw IK + retargeted joint targets in radians
+-* `q_filtered` — `(N, 39)` C1 safety-filtered trajectory targets in radians
+-* `q_actual` — `(N, 39)` actual achieved robot joint positions from closed-loop PD controller
+-* `q_dot_actual` — `(N, 39)` actual achieved joint velocities in `rad/s`
+-* `grip_aperture` — `(N, 2)` `[left_grip_ratio, right_grip_ratio]` in `[0.0, 1.0]`
+-* `finger_forces_n` — `(N, 10)` virtual spring-tendon impedance proxy `[L_thumb..L_pinky, R_thumb..R_pinky]` (`N`)
+-* `simulated_contact_forces_n` — `(N, 2)` real MuJoCo solver contact forces `[left_contact_n, right_contact_n]` (`N`)
+-* `ik_error_m` — `(N,)` mean bilateral wrist IK position error in meters
+-* `tracking_rmse_rad` — `(N,)` closed-loop controller tracking RMSE in radians
+-* `occlusion_flag` — `(N,)` boolean low-confidence / occlusion indicator
+-* `joint_names` — `(39,)` controlled joint name array
+-* `task_label` — string episode task metadata
++## Demonstration Dataset Schema v2.0 & Quality Pipeline
++
++Each episode saved by `TrajectoryRecorder` (`.npz` + `.meta.json` sidecar) adheres to **Schema Version `2.0`** (with backward compatibility in `EpisodeValidator` for legacy `"1.0"` files) and explicitly separates five signal tiers:
++
++1. **Human-Derived Observations:**
++   - `human_pose_3d` (`(N, 33, 3)` meters in hip-centered MediaPipe world frame), `human_pose_2d` (`(N, 33, 3)` normalized image coords), `pose_confidence` (`(N, 33)` in `[0, 1]`), `pose_visibility` (`(N, 33)` in `[0, 1]`), `left_hand_3d` / `right_hand_3d` (`(N, 21, 3)` meters), `hand_scores` (`(N, 2)`).
++2. **IK-Generated Targets:**
++   - `q_target` (`(N, 39)` rad), `ik_error_m` (`(N,)` meters), `ik_orientation_error_rad` (`(N,)` rad).
++3. **Trajectory Generator References:**
++   - `q_ref` / `q_filtered` (`(N, 39)` rad), `v_ref` (`(N, 39)` rad/s), `a_ref` (`(N, 39)` rad/s²), `j_ref` (`(N, 39)` rad/s³).
++4. **Controller Commands:**
++   - `q_ctrl_cmd` (`(N, 39)` rad sent to MuJoCo `data.ctrl`), `applied_torques_nm` (`(N, 39)` Nm after `forcerange` clamping), `controller_saturation_ratio` (`(N,)` in `[0, 1]`).
++5. **Actual Simulator Measurements & Safety Telemetry:**
++   - `q_actual` (`(N, 39)` rad from MuJoCo `data.qpos`), `q_dot_actual` (`(N, 39)` rad/s from MuJoCo `data.qvel`), `tracking_error_rad` (`(N, 39)` `q_ref - q_actual`), `joint_confidence` (`(N, 39)`), `replan_event` (`(N,)`), `rejected_target_event` (`(N,)`), `limit_clipped_count` (`(N,)`), `velocity_limited` / `acceleration_limited` / `jerk_limited` (`(N,)`), `degradation_mode` (`(N,)`), `occlusion_flag` (`(N,)`), `sample_valid` (`(N,)`), `grip_aperture` (`(N, 2)`), `finger_forces_n` (`(N, 10)` virtual proxy), `simulated_contact_forces_n` (`(N, 2)` real MuJoCo contacts).
++
++### Explainable Quality Scoring & Classification (`DemonstrationQualityAssessor`)
++Episodes are scored (`0–100`) across 5 weighted dimensions:
++- **Perception Confidence (`20%`)**, **Completeness (`25%`)**, **Tracking Accuracy (`25%`)**, **Motion Smoothness (`15%`)**, and **Safety & Consistency (`15%`)**.
++- Any critical failure (schema validation error, non-finite joint value, `< 10` frames, `valid_sample_ratio < 0.55`, or `tracking_rmse > 0.12 rad`) immediately classifies the episode as **`rejected`** so high sub-scores never mask critical defects.
++- `DemonstrationDatasetManager.export_accepted_dataset()` exports only validated, `accepted` episodes into a deterministic `consolidated_dataset.npz` (with `episode_boundaries` index slices) and `export_manifest.json` with SHA-256 checksums.
++
++---
++
++## Known Limitations & Unresolved Issues
++
++1. **Monocular 3D Depth & Uncalibrated Intrinsics:** `human_pose_3d` relies on MediaPipe's monocular metric world estimation rather than stereo depth or AprilTag extrinsic calibration; `human_pose_2d` is recorded alongside `human_pose_3d` so future multi-view or depth-calibrated pipelines can re-triangulate 3D poses offline.
++2. **Kinematic Upper-Body Execution on Welded Standing Base:** While `q_actual` and `q_dot_actual` are read from MuJoCo `data.qpos`/`data.qvel` after closed-loop `JointPDController` integration and `mj_kinematics` + `mj_collision`, full multi-substep `mj_step` contact dynamics with external manipulable objects is not yet enabled by default (`simulated_contact_forces_n` is `0.0 N` in free-air demonstrations).
++3. **Hand Self-Collision Capsule Overlaps:** Adjacent finger collision capsules in `g1_with_revo_hands.xml` report geom overlaps during tight fist closure; adding `<exclude>` pairs for adjacent finger links in the MJCF will clean up self-collision counts.
+ 
+ ---
+ 
+-## Running Automated Unit, Stress & Integration Tests
++## Running Automated Unit, Benchmark & Dataset Regression Tests
+ 
+ ```bash
+ uv run pytest -v
+diff --git a/src/imitation/app.py b/src/imitation/app.py
+index da15186..7307036 100644
+--- a/src/imitation/app.py
++++ b/src/imitation/app.py
+@@ -18,6 +18,7 @@ import numpy as np
+ 
+ from imitation.benchmark import format_benchmark_report_text, run_motion_reliability_benchmark
+ from imitation.controller import JointPDController
++from imitation.dataset import DemonstrationDatasetManager, DemonstrationQualityAssessor, EpisodeValidator
+ from imitation.filters import JointSafetyFilter
+ from imitation.imitation_learning import BehavioralCloningPolicy, train_and_evaluate_bc_from_episodes
+ from imitation.metrics import MetricsTracker, TrajectoryRecorder, save_trajectory_comparison_plot
+@@ -203,6 +204,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
+         default=None,
+         help="Optional path to export readable Markdown benchmark report.",
+     )
++    parser.add_argument(
++        "--dataset-dir",
++        type=Path,
++        default=None,
++        help="Optional root directory for multi-episode DemonstrationDatasetManager storage & manifest.",
++    )
++    parser.add_argument(
++        "--task-label",
++        type=str,
++        default="free_imitation",
++        help="Task or movement label stored in recorded demonstration episode metadata.",
++    )
++    parser.add_argument(
++        "--validate-episode",
++        type=Path,
++        default=None,
++        help="Validate and quality-score an existing `.npz` episode file and exit.",
++    )
++    parser.add_argument(
++        "--export-dataset",
++        type=Path,
++        default=None,
++        help="Export accepted episodes from `--dataset-dir` into a curated export directory.",
++    )
+     parser.add_argument(
+         "--ego-pip",
+         action="store_true",
+@@ -243,6 +268,35 @@ def main(argv: list[str] | None = None) -> int:
+         print(f"[Saved Benchmark Markdown] {out_md}")
+         return 0
+ 
++    if args.validate_episode is not None:
++        val_rep = EpisodeValidator().validate(args.validate_episode)
++        qual_rep = DemonstrationQualityAssessor().assess(args.validate_episode, validation_report=val_rep)
++        print(
++            f"[Episode Validation] {args.validate_episode} | schema=v{val_rep.schema_version} | "
++            f"valid={val_rep.is_valid} | frames={val_rep.num_frames} | duration={val_rep.duration_s:.2f}s | "
++            f"quality={qual_rep.classification.upper()} ({qual_rep.overall_score:.1f}/100)"
++        )
++        if val_rep.errors:
++            print(f"  Errors   : {val_rep.errors}")
++        if val_rep.warnings:
++            print(f"  Warnings : {val_rep.warnings}")
++        if qual_rep.critical_failures:
++            print(f"  Failures : {qual_rep.critical_failures}")
++        if qual_rep.review_reasons:
++            print(f"  Review   : {qual_rep.review_reasons}")
++        return 0 if val_rep.is_valid else 1
++
++    if args.export_dataset is not None and args.video is None and args.replay_episode is None:
++        ds_root = args.dataset_dir or (PROJECT_ROOT / "outputs" / "dataset")
++        mgr = DemonstrationDatasetManager(ds_root)
++        exp_manifest = mgr.export_accepted_dataset(args.export_dataset)
++        print(
++            f"[Exported Curated Dataset] {args.export_dataset} | "
++            f"accepted_episodes={exp_manifest['exported_episodes_count']} | "
++            f"frames={exp_manifest['exported_frames_count']}"
++        )
++        return 0
++
+     sim = UnitreeG1Simulator(
+         args.scene_xml,
+         render_width=args.width,
+@@ -338,8 +392,11 @@ def main(argv: list[str] | None = None) -> int:
+         )
+ 
+     recorder: TrajectoryRecorder | None = (
+-        TrajectoryRecorder(joint_names=retargeter.joint_names)
+-        if (args.save_trajectory is not None or args.plot_trajectory is not None)
++        TrajectoryRecorder(
++            joint_names=retargeter.joint_names,
++            task_label=args.task_label,
++        )
++        if (args.save_trajectory is not None or args.plot_trajectory is not None or args.dataset_dir is not None)
+         else None
+     )
+     is_recording = recorder is not None
+@@ -387,24 +444,36 @@ def main(argv: list[str] | None = None) -> int:
+                         timestamp=timestamp,
+                     )
+                 pose_ok = bool(np.all(np.isfinite(p3d)))
++                pconf = (
++                    replay_data["pose_confidence"][frame_idx].astype(np.float64)
++                    if "pose_confidence" in replay_data
++                    else pvis.copy()
++                )
+                 obs = PerceptionResult(
+                     pose_detected=pose_ok,
+-                    pose_2d=None,
++                    pose_2d=(
++                        replay_data["human_pose_2d"][frame_idx].astype(np.float64)
++                        if "human_pose_2d" in replay_data and np.all(np.isfinite(replay_data["human_pose_2d"][frame_idx]))
++                        else None
++                    ),
+                     pose_3d=p3d if pose_ok else None,
+                     pose_visibility=pvis,
++                    pose_confidence=pconf,
+                     left_hand=lh_obs,
+                     right_hand=rh_obs,
+                     occlusion_warning=bool(replay_data["occlusion_flag"][frame_idx]),
+                     timestamp=timestamp,
+                     tracking_valid=pose_ok,
+                 )
++                replay_ep_id = str(replay_data["episode_id"]) if "episode_id" in replay_data else args.replay_episode.stem
++                replay_schema = str(replay_data["schema_version"]) if "schema_version" in replay_data else "1.0"
+                 frame_bgr = np.full((args.height, args.width, 3), (28, 32, 40), dtype=np.uint8)
+                 cv2.putText(
+                     frame_bgr,
+-                    f"OFFLINE EPISODE REPLAY (Frame {frame_idx + 1}/{n_rep})",
++                    f"OFFLINE EPISODE REPLAY ({replay_ep_id} | v{replay_schema} | Frame {frame_idx + 1}/{n_rep})",
+                     (18, args.height // 2),
+                     cv2.FONT_HERSHEY_SIMPLEX,
+-                    0.60,
++                    0.52,
+                     (120, 225, 180),
+                     2,
+                     cv2.LINE_AA,
+@@ -434,9 +503,11 @@ def main(argv: list[str] | None = None) -> int:
+                 obs = tracker.process(frame_bgr, timestamp_ms=int(timestamp * 1000.0), mirrored=mirrored)
+                 t_perc = time.perf_counter()
+ 
+-            # Stage 1: Task-Space Retargeting (or Supervised Behavioral Cloning Policy if active)
++            # Stage 1: Task-Space Retargeting (or Exact Recorded Trajectory Reference during Offline Replay)
+             retarget_res = retargeter.retarget(obs)
+-            if active_bc is not None and obs.pose_3d is not None:
++            if replay_data is not None and "q_target" in replay_data:
++                q_desired = replay_data["q_target"][frame_idx].astype(np.float64)
++            elif active_bc is not None and obs.pose_3d is not None:
+                 lh_pts = obs.left_hand.landmarks_3d if obs.left_hand is not None else None
+                 rh_pts = obs.right_hand.landmarks_3d if obs.right_hand is not None else None
+                 prev_q = controller._q_actual if controller._q_actual is not None else init_q
+@@ -445,6 +516,13 @@ def main(argv: list[str] | None = None) -> int:
+                 q_desired = retarget_res.q_controlled
+             t_ret = time.perf_counter()
+ 
++            # On frame 0, snap trajectory generator, controller, and MuJoCo state to the initial human pose
++            # so demonstrations do not start with an artificial neutral-to-human startup jump
++            if frame_idx == 0:
++                traj_gen.reset(q_desired, initial_t=timestamp)
++                controller.reset(q_desired, initial_t=timestamp)
++                sim.apply_controlled_joints(retargeter.qpos_indices, q_desired)
++
+             # Stage 2: Feedback-Aware Adaptive Trajectory Generator & Safety Supervisor
+             q_sim_curr, q_dot_sim_curr = sim.get_controlled_state(retargeter.qpos_indices)
+             traj_res = traj_gen.step(
+@@ -527,22 +605,37 @@ def main(argv: list[str] | None = None) -> int:
+             if is_recording and recorder is not None:
+                 recorder.append(
+                     timestamp=timestamp,
++                    frame_index=frame_idx,
+                     control_timestamp=t_ctrl - t_start,
+                     pose_3d=obs.pose_3d,
++                    pose_2d=obs.pose_2d,
++                    pose_conf=obs.pose_confidence if obs.pose_confidence is not None else obs.pose_visibility,
+                     pose_vis=obs.pose_visibility,
+                     left_hand_pts=obs.left_hand.landmarks_3d if obs.left_hand is not None else None,
+                     right_hand_pts=obs.right_hand.landmarks_3d if obs.right_hand is not None else None,
++                    left_hand_score=obs.left_hand.score if obs.left_hand is not None else 0.0,
++                    right_hand_score=obs.right_hand.score if obs.right_hand is not None else 0.0,
+                     q_target=q_desired,
++                    ik_error_m=retarget_res.ik_position_error_m,
++                    ik_orientation_error_rad=retarget_res.ik_orientation_error_rad,
+                     q_filtered=traj_res.q_ref,
+                     v_ref=traj_res.v_ref,
++                    a_ref=traj_res.a_ref,
++                    j_ref=traj_res.j_ref,
++                    q_ctrl_cmd=ctrl_res.q_ctrl_target,
++                    applied_torques_nm=ctrl_res.applied_torques_nm,
+                     q_actual=ctrl_res.q_actual,
+                     q_dot_actual=ctrl_res.q_dot_actual,
+                     tracking_error_rad=ctrl_res.tracking_error_rad,
+                     joint_confidence=traj_res.confidence,
+                     replan_event=traj_res.replan_event,
+                     rejected_target_event=traj_res.rejected_target_event,
++                    limit_clipped_count=len(traj_res.clipped_joint_names),
++                    velocity_limited=traj_res.velocity_limited,
++                    acceleration_limited=traj_res.acceleration_limited,
++                    jerk_limited=traj_res.jerk_limited,
++                    degradation_mode=traj_res.degradation_mode,
+                     controller_saturation_ratio=ctrl_res.saturation_ratio,
+-                    ik_error_m=retarget_res.ik_position_error_m,
+                     occlusion_flag=obs.occlusion_warning,
+                     left_grip_ratio=force_tel.left_grip_ratio,
+                     right_grip_ratio=force_tel.right_grip_ratio,
+@@ -585,15 +678,31 @@ def main(argv: list[str] | None = None) -> int:
+                     show_ego_pip = not show_ego_pip
+                 elif key == ord("r"):
+                     if not is_recording:
+-                        recorder = TrajectoryRecorder(joint_names=retargeter.joint_names)
++                        recorder = TrajectoryRecorder(
++                            joint_names=retargeter.joint_names,
++                            task_label=args.task_label,
++                        )
++                        recorder.start(task_label=args.task_label)
+                         is_recording = True
+                     else:
+                         is_recording = False
+                         if recorder is not None and len(recorder.timestamps) > 0:
++                            recorder.stop()
+                             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                             out_path = args.save_trajectory or (PROJECT_ROOT / "outputs" / f"trajectory_{stamp}.npz")
+                             saved = recorder.save(out_path)
+                             print(f"[Saved trajectory] {saved} ({len(recorder.timestamps)} frames)")
++                elif key == ord("p") and recorder is not None:
++                    if recorder.status == "recording":
++                        recorder.pause()
++                        print("[Recording Paused]")
++                    elif recorder.status == "paused":
++                        recorder.resume()
++                        print("[Recording Resumed]")
++                elif key == ord("x") and recorder is not None:
++                    recorder.discard()
++                    is_recording = False
++                    print("[Recording Discarded]")
+ 
+             frame_idx += 1
+     finally:
+@@ -610,11 +719,30 @@ def main(argv: list[str] | None = None) -> int:
+             cv2.destroyAllWindows()
+ 
+     saved_npz_path: Path | None = None
+-    if recorder is not None and len(recorder.timestamps) > 0:
++    if recorder is not None and recorder.status != "discarded" and len(recorder.timestamps) > 0:
++        recorder.stop()
+         out_npz = args.save_trajectory or (PROJECT_ROOT / "outputs" / "latest_episode.npz")
+         saved_npz_path = recorder.save(out_npz)
+         if args.save_trajectory is not None:
+             print(f"[Saved trajectory] {saved_npz_path} ({len(recorder.timestamps)} frames)")
++        if args.dataset_dir is not None:
++            ds_mgr = DemonstrationDatasetManager(
++                args.dataset_dir,
++                expected_joint_names=retargeter.joint_names,
++            )
++            ep_meta = ds_mgr.register_episode(saved_npz_path, allow_overwrite=True)
++            print(
++                f"[Registered Dataset Episode] {ep_meta.episode_id} -> {args.dataset_dir} | "
++                f"valid={ep_meta.validation['is_valid']} | "
++                f"quality={ep_meta.quality['classification'].upper()} ({ep_meta.quality['overall_score']:.1f}/100)"
++            )
++            if args.export_dataset is not None:
++                exp_man = ds_mgr.export_accepted_dataset(args.export_dataset)
++                print(
++                    f"[Exported Curated Dataset] {args.export_dataset} | "
++                    f"accepted_episodes={exp_man['exported_episodes_count']} | "
++                    f"frames={exp_man['exported_frames_count']}"
++                )
+         if args.plot_trajectory is not None:
+             plot_p = save_trajectory_comparison_plot(saved_npz_path, args.plot_trajectory)
+             print(f"[Saved trajectory comparison plot] {plot_p}")
+diff --git a/src/imitation/dataset.py b/src/imitation/dataset.py
+new file mode 100644
+index 0000000..9f66e9a
+--- /dev/null
++++ b/src/imitation/dataset.py
+@@ -0,0 +1,818 @@
++"""Structured Demonstration Dataset Pipeline: Schema v2.0, Validation, Explainable Quality Scoring, Manifest & Export.
++
++Provides a reproducible demonstration data collection, validation, quality assessment, dataset curation,
++and export system for `RealTimeRobotImitation` without silent repair or data fabrication.
++
++Explicitly distinguishes:
++  1. Human-derived observations (`human_pose_3d`, `human_pose_2d`, `left_hand_3d`, `right_hand_3d`, `pose_confidence`, `pose_visibility`)
++  2. Retargeted / IK-generated joint targets (`q_target`, `ik_error_m`, `ik_orientation_error_rad`)
++  3. Trajectory generator references (`q_ref`, `v_ref`, `a_ref`, `j_ref`)
++  4. Controller commands (`q_ctrl_cmd`, `applied_torques_nm`, `controller_saturation_ratio`)
++  5. Actual MuJoCo simulator measurements (`q_actual`, `q_dot_actual`, `simulated_contact_forces_n`)
++"""
++
++from __future__ import annotations
++
++from dataclasses import asdict, dataclass, field
++from datetime import datetime, timezone
++import hashlib
++import json
++from pathlib import Path
++import shutil
++import numpy as np
++
++
++DATASET_SCHEMA_VERSION = "2.0"
++SUPPORTED_SCHEMA_VERSIONS = {"1.0", "2.0"}
++COORDINATE_CONVENTION_SPEC = (
++    "human_pose_3d: MediaPipe hip-centered metric world coordinates (m); "
++    "robot joints: Unitree G1 + Revo 5-Finger radians in MuJoCo body frame; "
++    "timestamps: monotonic presentation seconds (s)"
++)
++
++REQUIRED_V2_SIGNALS: dict[str, tuple[int, ...]] = {
++    "timestamps": (1,),
++    "control_timestamps": (1,),
++    "frame_indices": (1,),
++    "human_pose_3d": (3, 33, 3),
++    "human_pose_2d": (3, 33, 3),
++    "pose_confidence": (2, 33),
++    "pose_visibility": (2, 33),
++    "left_hand_3d": (3, 21, 3),
++    "right_hand_3d": (3, 21, 3),
++    "hand_scores": (2, 2),
++    "q_target": (2, -1),
++    "ik_error_m": (1,),
++    "ik_orientation_error_rad": (1,),
++    "q_ref": (2, -1),
++    "q_filtered": (2, -1),
++    "v_ref": (2, -1),
++    "a_ref": (2, -1),
++    "j_ref": (2, -1),
++    "q_ctrl_cmd": (2, -1),
++    "applied_torques_nm": (2, -1),
++    "controller_saturation_ratio": (1,),
++    "q_actual": (2, -1),
++    "q_dot_actual": (2, -1),
++    "tracking_error_rad": (2, -1),
++    "joint_confidence": (2, -1),
++    "replan_event": (1,),
++    "rejected_target_event": (1,),
++    "limit_clipped_count": (1,),
++    "velocity_limited": (1,),
++    "acceleration_limited": (1,),
++    "jerk_limited": (1,),
++    "degradation_mode": (1,),
++    "occlusion_flag": (1,),
++    "sample_valid": (1,),
++    "grip_aperture": (2, 2),
++    "finger_forces_n": (2, 10),
++    "simulated_contact_forces_n": (2, 2),
++}
++
++
++@dataclass
++class ValidationReport:
++    """Explicit result of Phase-4 episode validation (never silently alters or deletes corrupted data)."""
++
++    episode_path: str
++    episode_id: str
++    schema_version: str
++    version_compatible: bool
++    is_valid: bool
++    num_frames: int
++    num_joints: int
++    duration_s: float
++    errors: list[str] = field(default_factory=list)
++    warnings: list[str] = field(default_factory=list)
++    missing_signals: list[str] = field(default_factory=list)
++    dimension_mismatches: list[str] = field(default_factory=list)
++    non_finite_joint_count: int = 0
++    non_finite_unmasked_pose_count: int = 0
++    timestamps_monotonic: bool = True
++    duplicate_timestamp_count: int = 0
++    dropped_frame_intervals: int = 0
++    abnormal_velocity_steps: int = 0
++    abnormal_acceleration_steps: int = 0
++    invalid_confidence_count: int = 0
++    repair_notes: list[str] = field(default_factory=list)
++
++
++@dataclass
++class QualityThresholds:
++    """Configurable, transparent thresholds for Phase-5 demonstration quality assessment."""
++
++    min_frames: int = 10
++    min_duration_s: float = 0.25
++    min_valid_sample_ratio_accept: float = 0.85
++    min_valid_sample_ratio_review: float = 0.55
++    min_mean_confidence_accept: float = 0.65
++    min_mean_confidence_review: float = 0.40
++    max_tracking_rmse_accept_rad: float = 0.045
++    max_tracking_rmse_review_rad: float = 0.120
++    max_ik_error_accept_m: float = 0.035
++    max_ik_error_review_m: float = 0.080
++    max_mean_jerk_accept_rad_s3: float = 650.0
++    max_mean_jerk_review_rad_s3: float = 1500.0
++    max_rejected_target_ratio_accept: float = 0.10
++    max_rejected_target_ratio_review: float = 0.30
++    max_dropped_frame_ratio_accept: float = 0.10
++
++
++@dataclass
++class QualityAssessment:
++    """Explainable demonstration quality score and classification (`accepted`, `review_required`, `rejected`)."""
++
++    classification: str  # "accepted", "review_required", or "rejected"
++    overall_score: float  # [0.0, 100.0]
++    perception_confidence_score: float
++    completeness_score: float
++    tracking_accuracy_score: float
++    smoothness_score: float
++    safety_consistency_score: float
++    critical_failures: list[str] = field(default_factory=list)
++    review_reasons: list[str] = field(default_factory=list)
++    metrics_summary: dict[str, float] = field(default_factory=dict)
++
++
++@dataclass
++class EpisodeMetadata:
++    """Structured metadata sidecar for each recorded demonstration episode."""
++
++    episode_id: str
++    schema_version: str
++    recording_status: str  # "saved", "stopped", "paused", "recording", "discarded"
++    task_label: str
++    recording_conditions: str
++    coordinate_convention: str
++    created_at_utc: str
++    start_timestamp_s: float
++    end_timestamp_s: float
++    duration_s: float
++    frame_count: int
++    paused_segments_count: int
++    num_joints: int
++    joint_names: list[str]
++    npz_filename: str
++    sha256_checksum: str
++    validation: dict[str, object]
++    quality: dict[str, object]
++
++
++def compute_file_sha256(path: str | Path) -> str:
++    h = hashlib.sha256()
++    with Path(path).open("rb") as f:
++        while chunk := f.read(65536):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++class EpisodeValidator:
++    """Phase-4 Demonstration Episode Validator.
++
++    Checks schema version compatibility, missing signals, tensor dimensions, non-finite values,
++    timestamp monotonicity, duplicate timestamps, dropped frames, joint ordering consistency,
++    coordinate convention metadata, abnormal joint velocities/accelerations, and confidence bounds.
++    """
++
++    def __init__(
++        self,
++        expected_joint_names: list[str] | None = None,
++        max_plausible_velocity_rad_s: float = 14.0,
++        max_plausible_acceleration_rad_s2: float = 160.0,
++        dropped_frame_dt_threshold_s: float = 0.085,
++    ) -> None:
++        self.expected_joint_names = None if expected_joint_names is None else list(expected_joint_names)
++        self.max_plausible_velocity_rad_s = float(max_plausible_velocity_rad_s)
++        self.max_plausible_acceleration_rad_s2 = float(max_plausible_acceleration_rad_s2)
++        self.dropped_frame_dt_threshold_s = float(dropped_frame_dt_threshold_s)
++
++    def validate(self, npz_path: str | Path) -> ValidationReport:
++        p = Path(npz_path)
++        if not p.exists():
++            return ValidationReport(
++                episode_path=str(p),
++                episode_id="missing",
++                schema_version="unknown",
++                version_compatible=False,
++                is_valid=False,
++                num_frames=0,
++                num_joints=0,
++                duration_s=0.0,
++                errors=[f"Episode file does not exist: {p}"],
++            )
++
++        data = dict(np.load(p, allow_pickle=False))
++        schema_ver = str(data["schema_version"]) if "schema_version" in data else "1.0"
++        ep_id = str(data["episode_id"]) if "episode_id" in data else p.stem
++
++        errors: list[str] = []
++        warnings: list[str] = []
++        missing_signals: list[str] = []
++        dim_mismatches: list[str] = []
++
++        version_ok = schema_ver in SUPPORTED_SCHEMA_VERSIONS
++        if not version_ok:
++            errors.append(
++                f"Incompatible schema_version '{schema_ver}'. Supported versions: {sorted(SUPPORTED_SCHEMA_VERSIONS)}"
++            )
++
++        if "timestamps" not in data or "q_actual" not in data or "joint_names" not in data:
++            for req in ("timestamps", "q_actual", "joint_names"):
++                if req not in data:
++                    missing_signals.append(req)
++            errors.append(f"Missing core arrays: {missing_signals}")
++            return ValidationReport(
++                episode_path=str(p),
++                episode_id=ep_id,
++                schema_version=schema_ver,
++                version_compatible=version_ok,
++                is_valid=False,
++                num_frames=0,
++                num_joints=0,
++                duration_s=0.0,
++                errors=errors,
++                missing_signals=missing_signals,
++            )
++
++        ts = np.asarray(data["timestamps"], dtype=np.float64)
++        q_act = np.asarray(data["q_actual"], dtype=np.float64)
++        j_names = [str(x) for x in data["joint_names"]]
++        n_frames = int(len(ts))
++        n_joints = int(len(j_names))
++
++        if n_frames == 0:
++            errors.append("Incomplete episode: num_frames == 0")
++
++        # Check joint ordering consistency
++        if self.expected_joint_names is not None and j_names != self.expected_joint_names:
++            errors.append(
++                f"Inconsistent joint ordering: got {len(j_names)} joints, expected {len(self.expected_joint_names)} matching canonical order"
++            )
++
++        # Coordinate convention check
++        if schema_ver == "2.0":
++            coord_conv = str(data.get("coordinate_convention", ""))
++            if "MediaPipe" not in coord_conv or "MuJoCo" not in coord_conv:
++                errors.append(f"Invalid or missing coordinate_convention metadata: '{coord_conv}'")
++
++        # Check required signals & dimensions
++        required_map = REQUIRED_V2_SIGNALS if schema_ver == "2.0" else {
++            "timestamps": (1,),
++            "human_pose_3d": (3, 33, 3),
++            "q_target": (2, -1),
++            "q_actual": (2, -1),
++            "ik_error_m": (1,),
++            "occlusion_flag": (1,),
++        }
++        for sig_name, spec in required_map.items():
++            if sig_name not in data:
++                missing_signals.append(sig_name)
++                continue
++            arr = np.asarray(data[sig_name])
++            expected_ndim = spec[0]
++            if arr.ndim != expected_ndim:
++                dim_mismatches.append(f"{sig_name}: expected {expected_ndim}D, got {arr.ndim}D {arr.shape}")
++                continue
++            if n_frames > 0 and arr.shape[0] != n_frames:
++                dim_mismatches.append(f"{sig_name}: leading frame dim {arr.shape[0]} != timestamps len {n_frames}")
++            for axis_idx, expected_size in enumerate(spec[1:], start=1):
++                actual_size = arr.shape[axis_idx]
++                target_size = n_joints if expected_size == -1 else expected_size
++                if actual_size != target_size:
++                    dim_mismatches.append(
++                        f"{sig_name}: axis {axis_idx} size {actual_size} != expected {target_size}"
++                    )
++
++        if missing_signals:
++            errors.append(f"Missing required schema v{schema_ver} signals: {missing_signals}")
++        if dim_mismatches:
++            errors.append(f"Signal dimension mismatches: {dim_mismatches}")
++
++        # Timestamp monotonicity, duplicates, and dropped frame intervals
++        monotonic = True
++        dup_ts = 0
++        dropped_intervals = 0
++        duration_s = 0.0
++        if n_frames >= 2:
++            if not np.all(np.isfinite(ts)):
++                errors.append("Timestamps contain non-finite (NaN/Inf) values")
++                monotonic = False
++            else:
++                dts = np.diff(ts)
++                duration_s = float(max(0.0, ts[-1] - ts[0]))
++                if np.any(dts < -1e-9):
++                    monotonic = False
++                    errors.append(f"Non-monotonic timestamps detected (min dt = {float(np.min(dts)):.6f}s)")
++                dup_ts = int(np.sum(np.abs(dts) <= 1e-9))
++                if dup_ts > 0:
++                    errors.append(f"Duplicate timestamps detected: {dup_ts} zero-dt intervals")
++                dropped_intervals = int(np.sum(dts > self.dropped_frame_dt_threshold_s))
++                if dropped_intervals > 0:
++                    warnings.append(
++                        f"Detected {dropped_intervals} frame intervals > {self.dropped_frame_dt_threshold_s * 1000.0:.0f}ms"
++                    )
++
++        # Non-finite checks on robot joint & control arrays (must ALWAYS be finite)
++        joint_check_keys = [
++            k for k in ("q_target", "q_ref", "q_filtered", "v_ref", "a_ref", "q_ctrl_cmd", "q_actual", "q_dot_actual")
++            if k in data
++        ]
++        non_finite_joints = 0
++        for k in joint_check_keys:
++            arr = np.asarray(data[k], dtype=np.float64)
++            bad = int(np.sum(~np.isfinite(arr)))
++            if bad > 0:
++                non_finite_joints += bad
++                errors.append(f"Signal '{k}' contains {bad} non-finite (NaN/Inf) entries")
++
++        # Non-finite check on human_pose_3d during frames marked sample_valid=True and occlusion_flag=False
++        non_finite_unmasked_pose = 0
++        if "human_pose_3d" in data and n_frames > 0 and data["human_pose_3d"].shape[0] == n_frames:
++            p3d = np.asarray(data["human_pose_3d"], dtype=np.float64)
++            occ = np.asarray(data.get("occlusion_flag", np.zeros(n_frames, dtype=bool)), dtype=bool)
++            s_val = np.asarray(data.get("sample_valid", np.ones(n_frames, dtype=bool)), dtype=bool)
++            for i in range(n_frames):
++                if (s_val[i] and not occ[i]) and not np.all(np.isfinite(p3d[i])):
++                    non_finite_unmasked_pose += 1
++            if non_finite_unmasked_pose > 0:
++                errors.append(
++                    f"human_pose_3d contains non-finite landmarks on {non_finite_unmasked_pose} frames marked valid/unoccluded"
++                )
++
++        # Confidence bounds check [0.0, 1.0]
++        invalid_conf_count = 0
++        for ck in ("pose_confidence", "pose_visibility", "joint_confidence", "hand_scores"):
++            if ck in data:
++                carr = np.asarray(data[ck], dtype=np.float64)
++                bad_c = int(np.sum((~np.isfinite(carr)) | (carr < -1e-5) | (carr > 1.0 + 1e-5)))
++                if bad_c > 0:
++                    invalid_conf_count += bad_c
++                    errors.append(f"Confidence signal '{ck}' has {bad_c} values outside [0.0, 1.0]")
++
++        # Abnormal velocity & acceleration check
++        abnormal_vel = 0
++        abnormal_acc = 0
++        if n_frames >= 3 and q_act.ndim == 2 and q_act.shape[0] == n_frames and monotonic and dup_ts == 0:
++            dts_safe = np.maximum(np.diff(ts), 1e-4)[:, None]
++            v_est = np.diff(q_act, axis=0) / dts_safe
++            abnormal_vel = int(np.sum(np.max(np.abs(v_est), axis=1) > self.max_plausible_velocity_rad_s))
++            if abnormal_vel > 0:
++                warnings.append(
++                    f"Detected {abnormal_vel} steps with joint velocity > {self.max_plausible_velocity_rad_s:.1f} rad/s"
++                )
++            if n_frames >= 4:
++                a_est = np.diff(v_est, axis=0) / dts_safe[1:]
++                abnormal_acc = int(np.sum(np.max(np.abs(a_est), axis=1) > self.max_plausible_acceleration_rad_s2))
++                if abnormal_acc > 0:
++                    warnings.append(
++                        f"Detected {abnormal_acc} steps with joint acceleration > {self.max_plausible_acceleration_rad_s2:.1f} rad/s^2"
++                    )
++
++        return ValidationReport(
++            episode_path=str(p),
++            episode_id=ep_id,
++            schema_version=schema_ver,
++            version_compatible=version_ok,
++            is_valid=len(errors) == 0,
++            num_frames=n_frames,
++            num_joints=n_joints,
++            duration_s=duration_s,
++            errors=errors,
++            warnings=warnings,
++            missing_signals=missing_signals,
++            dimension_mismatches=dim_mismatches,
++            non_finite_joint_count=non_finite_joints,
++            non_finite_unmasked_pose_count=non_finite_unmasked_pose,
++            timestamps_monotonic=monotonic,
++            duplicate_timestamp_count=dup_ts,
++            dropped_frame_intervals=dropped_intervals,
++            abnormal_velocity_steps=abnormal_vel,
++            abnormal_acceleration_steps=abnormal_acc,
++            invalid_confidence_count=invalid_conf_count,
++        )
++
++    def repair_episode_copy(
++        self,
++        source_npz: str | Path,
++        repaired_npz: str | Path,
++    ) -> tuple[Path, list[str]]:
++        """Safely repairs a copy of an episode (preserving the original untouched!) and documents every repair action."""
++        src = Path(source_npz)
++        dst = Path(repaired_npz)
++        if src.resolve() == dst.resolve():
++            raise ValueError("repair_episode_copy requires a distinct destination path so original data is preserved.")
++        data = {k: np.asarray(v).copy() for k, v in np.load(src, allow_pickle=False).items()}
++        notes: list[str] = []
++
++        # 1. Repair duplicate or non-monotonic timestamps on the copy
++        if "timestamps" in data and len(data["timestamps"]) >= 2:
++            ts = data["timestamps"].astype(np.float64)
++            for i in range(1, len(ts)):
++                if not np.isfinite(ts[i]) or ts[i] <= ts[i - 1]:
++                    old_v = ts[i]
++                    ts[i] = ts[i - 1] + (1.0 / 30.0)
++                    notes.append(f"frame {i}: repaired non-monotonic timestamp {old_v} -> {ts[i]:.4f}s")
++            data["timestamps"] = ts
++
++        # 2. Repair out-of-range confidence values by clipping to [0, 1]
++        for ck in ("pose_confidence", "pose_visibility", "joint_confidence", "hand_scores"):
++            if ck in data:
++                carr = data[ck].astype(np.float32)
++                bad_mask = (~np.isfinite(carr)) | (carr < 0.0) | (carr > 1.0)
++                if np.any(bad_mask):
++                    n_bad = int(np.sum(bad_mask))
++                    data[ck] = np.clip(np.nan_to_num(carr, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
++                    notes.append(f"signal '{ck}': clamped {n_bad} out-of-range/NaN confidence entries to [0.0, 1.0]")
++
++        # 3. Mark frames with non-finite pose landmarks as sample_valid=False
++        if "human_pose_3d" in data and "sample_valid" in data:
++            p3d = data["human_pose_3d"]
++            sv = data["sample_valid"].astype(bool)
++            for i in range(len(sv)):
++                if sv[i] and not np.all(np.isfinite(p3d[i])):
++                    sv[i] = False
++                    notes.append(f"frame {i}: marked sample_valid=False due to non-finite human_pose_3d")
++            data["sample_valid"] = sv
++
++        data["repair_history"] = np.array("; ".join(notes) if notes else "none")
++        dst.parent.mkdir(parents=True, exist_ok=True)
++        np.savez_compressed(dst, **data)
++        return dst, notes
++
++
++class DemonstrationQualityAssessor:
++    """Phase-5 Transparent Demonstration Quality Scoring & Classification System.
++
++    Computes 5 explainable sub-scores in [0, 100]:
++      1. `perception_confidence_score` (weight 0.20)
++      2. `completeness_score` (weight 0.25)
++      3. `tracking_accuracy_score` (weight 0.25)
++      4. `smoothness_score` (weight 0.15)
++      5. `safety_consistency_score` (weight 0.15)
++
++    Critical failures (validation error, < min_frames, valid_sample_ratio < review threshold,
++    non-finite joint values, or abnormal velocity spike > 20% of episode) immediately classify the
++    episode as `"rejected"`, ensuring the composite score NEVER hides a critical failure.
++    """
++
++    def __init__(self, thresholds: QualityThresholds | None = None) -> None:
++        self.thresholds = thresholds or QualityThresholds()
++
++    def assess(
++        self,
++        npz_path: str | Path,
++        validation_report: ValidationReport | None = None,
++    ) -> QualityAssessment:
++        p = Path(npz_path)
++        val = validation_report or EpisodeValidator().validate(p)
++        th = self.thresholds
++
++        critical_failures: list[str] = []
++        review_reasons: list[str] = []
++
++        if not val.is_valid:
++            critical_failures.extend(val.errors)
++
++        if val.num_frames < th.min_frames:
++            critical_failures.append(f"Frame count {val.num_frames} < minimum required {th.min_frames}")
++        if val.duration_s < th.min_duration_s and val.num_frames >= 2:
++            critical_failures.append(f"Duration {val.duration_s:.3f}s < minimum required {th.min_duration_s:.3f}s")
++
++        if val.num_frames == 0 or not p.exists():
++            return QualityAssessment(
++                classification="rejected",
++                overall_score=0.0,
++                perception_confidence_score=0.0,
++                completeness_score=0.0,
++                tracking_accuracy_score=0.0,
++                smoothness_score=0.0,
++                safety_consistency_score=0.0,
++                critical_failures=critical_failures or ["Empty or missing episode"],
++            )
++
++        d = dict(np.load(p, allow_pickle=False))
++        n = val.num_frames
++
++        # 1. Perception confidence score
++        conf_arr = np.asarray(d.get("pose_confidence", d.get("pose_visibility", np.ones((n, 33)))), dtype=np.float64)
++        mean_conf = float(np.nanmean(conf_arr)) if conf_arr.size > 0 else 0.0
++        conf_score = float(np.clip((mean_conf / max(th.min_mean_confidence_accept, 1e-6)) * 85.0 + 15.0 * max(0.0, (mean_conf - th.min_mean_confidence_accept) / (1.0 - th.min_mean_confidence_accept + 1e-6)), 0.0, 100.0))
++        if mean_conf < th.min_mean_confidence_review:
++            critical_failures.append(f"Mean perception confidence {mean_conf:.3f} < reject floor {th.min_mean_confidence_review:.3f}")
++        elif mean_conf < th.min_mean_confidence_accept:
++            review_reasons.append(f"Mean perception confidence {mean_conf:.3f} < accept threshold {th.min_mean_confidence_accept:.3f}")
++
++        # 2. Completeness score (valid samples & dropped frames)
++        sample_valid = np.asarray(d.get("sample_valid", np.ones(n, dtype=bool)), dtype=bool)
++        valid_ratio = float(np.mean(sample_valid))
++        drop_ratio = float(val.dropped_frame_intervals / max(n - 1, 1))
++        completeness_score = float(np.clip(100.0 * valid_ratio - 40.0 * drop_ratio, 0.0, 100.0))
++        if valid_ratio < th.min_valid_sample_ratio_review:
++            critical_failures.append(f"Valid sample ratio {valid_ratio:.2f} < reject floor {th.min_valid_sample_ratio_review:.2f}")
++        elif valid_ratio < th.min_valid_sample_ratio_accept:
++            review_reasons.append(f"Valid sample ratio {valid_ratio:.2f} < accept threshold {th.min_valid_sample_ratio_accept:.2f}")
++        if drop_ratio > th.max_dropped_frame_ratio_accept:
++            review_reasons.append(f"Dropped frame interval ratio {drop_ratio:.2f} > {th.max_dropped_frame_ratio_accept:.2f}")
++
++        # 3. Tracking accuracy score (Frame-wise mean Ref->Actual RMSE & IK position error)
++        q_act = np.asarray(d["q_actual"], dtype=np.float64)
++        q_ref = np.asarray(d.get("q_ref", d.get("q_filtered", d["q_target"])), dtype=np.float64)
++        track_rmse = float(np.mean(np.sqrt(np.mean((q_ref - q_act) ** 2, axis=1))))
++        ik_err = float(np.mean(np.asarray(d.get("ik_error_m", np.zeros(n)), dtype=np.float64)))
++        track_score = float(np.clip(100.0 * (1.0 - 0.5 * (track_rmse / th.max_tracking_rmse_review_rad) - 0.5 * (ik_err / th.max_ik_error_review_m)), 0.0, 100.0))
++        if track_rmse > th.max_tracking_rmse_review_rad:
++            critical_failures.append(f"Tracking RMSE {track_rmse:.4f} rad > reject ceiling {th.max_tracking_rmse_review_rad:.4f} rad")
++        elif track_rmse > th.max_tracking_rmse_accept_rad:
++            review_reasons.append(f"Tracking RMSE {track_rmse:.4f} rad > accept threshold {th.max_tracking_rmse_accept_rad:.4f} rad")
++        if ik_err > th.max_ik_error_review_m:
++            critical_failures.append(f"Mean IK error {ik_err:.4f} m > reject ceiling {th.max_ik_error_review_m:.4f} m")
++        elif ik_err > th.max_ik_error_accept_m:
++            review_reasons.append(f"Mean IK error {ik_err:.4f} m > accept threshold {th.max_ik_error_accept_m:.4f} m")
++
++        # 4. Motion smoothness score (joint jerk)
++        ts = np.asarray(d["timestamps"], dtype=np.float64)
++        mean_jerk = 0.0
++        if n >= 4 and val.timestamps_monotonic and val.duplicate_timestamp_count == 0:
++            dts = np.maximum(np.diff(ts), 1e-4)[:, None]
++            vel = np.diff(q_act, axis=0) / dts
++            acc = np.diff(vel, axis=0) / dts[1:]
++            jerk = np.diff(acc, axis=0) / dts[2:]
++            mean_jerk = float(np.mean(np.abs(jerk)))
++        smooth_score = float(np.clip(100.0 * (1.0 - mean_jerk / (th.max_mean_jerk_review_rad_s3 * 1.25)), 0.0, 100.0))
++        if mean_jerk > th.max_mean_jerk_review_rad_s3:
++            review_reasons.append(f"Mean joint jerk {mean_jerk:.1f} rad/s^3 > {th.max_mean_jerk_review_rad_s3:.1f} rad/s^3")
++
++        # 5. Safety & signal consistency score (rejected targets, saturation, abnormal vel/acc)
++        rej_events = np.asarray(d.get("rejected_target_event", np.zeros(n, dtype=bool)), dtype=bool)
++        rej_ratio = float(np.mean(rej_events))
++        sat_arr = np.asarray(d.get("controller_saturation_ratio", np.zeros(n)), dtype=np.float64)
++        mean_sat = float(np.mean(sat_arr))
++        abn_ratio = float((val.abnormal_velocity_steps + val.abnormal_acceleration_steps) / max(n, 1))
++        safety_score = float(np.clip(100.0 * (1.0 - 1.5 * rej_ratio - 1.2 * mean_sat - 2.0 * abn_ratio), 0.0, 100.0))
++
++        if rej_ratio > th.max_rejected_target_ratio_review:
++            critical_failures.append(f"Rejected target ratio {rej_ratio:.2f} > reject ceiling {th.max_rejected_target_ratio_review:.2f}")
++        elif rej_ratio > th.max_rejected_target_ratio_accept:
++            review_reasons.append(f"Rejected target ratio {rej_ratio:.2f} > accept threshold {th.max_rejected_target_ratio_accept:.2f}")
++        if val.abnormal_velocity_steps > max(2, int(0.20 * n)):
++            critical_failures.append(f"Abnormal velocity steps ({val.abnormal_velocity_steps}) exceed safety limit")
++        elif val.abnormal_velocity_steps > 0 or val.abnormal_acceleration_steps > max(2, int(0.03 * n)):
++            review_reasons.append(
++                f"Detected {val.abnormal_velocity_steps} abnormal velocity and {val.abnormal_acceleration_steps} abnormal acceleration steps"
++            )
++
++        overall = (
++            0.20 * conf_score
++            + 0.25 * completeness_score
++            + 0.25 * track_score
++            + 0.15 * smooth_score
++            + 0.15 * safety_score
++        )
++
++        if len(critical_failures) > 0:
++            classification = "rejected"
++        elif len(review_reasons) > 0 or overall < 75.0:
++            classification = "review_required"
++        else:
++            classification = "accepted"
++
++        return QualityAssessment(
++            classification=classification,
++            overall_score=round(float(overall), 2),
++            perception_confidence_score=round(conf_score, 2),
++            completeness_score=round(completeness_score, 2),
++            tracking_accuracy_score=round(track_score, 2),
++            smoothness_score=round(smooth_score, 2),
++            safety_consistency_score=round(safety_score, 2),
++            critical_failures=critical_failures,
++            review_reasons=review_reasons,
++            metrics_summary={
++                "mean_perception_confidence": round(mean_conf, 4),
++                "valid_sample_ratio": round(valid_ratio, 4),
++                "tracking_rmse_rad": round(track_rmse, 5),
++                "mean_ik_error_m": round(ik_err, 5),
++                "mean_joint_jerk_rad_s3": round(mean_jerk, 2),
++                "rejected_target_ratio": round(rej_ratio, 4),
++                "mean_saturation_ratio": round(mean_sat, 4),
++            },
++        )
++
++
++class DemonstrationDatasetManager:
++    """Phase-6 & Phase-8 Multi-Episode Dataset Organizer, Manifest Builder, and Curated Exporter.
++
++    Directory Layout:
++      <dataset_root>/
++        manifest.json
++        episodes/
++          <episode_id>.npz
++          <episode_id>.meta.json
++
++    Guarantees:
++      - Never accidentally overwrites an existing episode unless `allow_overwrite=True`.
++      - Validates and quality-scores every registered episode.
++      - Maintains an atomic, deterministic `manifest.json` with aggregate dataset statistics.
++      - Exports only validated, `"accepted"` episodes into a clean, reproducible export bundle (`export_accepted_dataset`).
++    """
++
++    def __init__(
++        self,
++        dataset_root: str | Path,
++        *,
++        expected_joint_names: list[str] | None = None,
++        quality_thresholds: QualityThresholds | None = None,
++    ) -> None:
++        self.root = Path(dataset_root)
++        self.episodes_dir = self.root / "episodes"
++        self.manifest_path = self.root / "manifest.json"
++        self.validator = EpisodeValidator(expected_joint_names=expected_joint_names)
++        self.assessor = DemonstrationQualityAssessor(thresholds=quality_thresholds)
++        self.episodes_dir.mkdir(parents=True, exist_ok=True)
++
++    def register_episode(
++        self,
++        recorder_or_npz: object,
++        *,
++        episode_id: str | None = None,
++        allow_overwrite: bool = False,
++    ) -> EpisodeMetadata:
++        """Saves or imports an episode into `<dataset_root>/episodes/`, validates it, scores quality, and updates `manifest.json`."""
++        from imitation.metrics import TrajectoryRecorder
++
++        if isinstance(recorder_or_npz, TrajectoryRecorder):
++            rec = recorder_or_npz
++            ep_id = episode_id or rec.episode_id
++            target_npz = self.episodes_dir / f"{ep_id}.npz"
++            if target_npz.exists() and not allow_overwrite:
++                raise FileExistsError(f"Episode '{ep_id}' already exists at {target_npz}. Refusing to overwrite.")
++            rec.episode_id = ep_id
++            rec.save(target_npz, allow_overwrite=allow_overwrite)
++        else:
++            src_path = Path(str(recorder_or_npz))
++            if not src_path.exists():
++                raise FileNotFoundError(f"Source episode NPZ not found: {src_path}")
++            d_tmp = np.load(src_path, allow_pickle=False)
++            ep_id = episode_id or (str(d_tmp["episode_id"]) if "episode_id" in d_tmp else src_path.stem)
++            target_npz = self.episodes_dir / f"{ep_id}.npz"
++            if target_npz.exists() and not allow_overwrite and src_path.resolve() != target_npz.resolve():
++                raise FileExistsError(f"Episode '{ep_id}' already exists at {target_npz}. Refusing to overwrite.")
++            if src_path.resolve() != target_npz.resolve():
++                shutil.copy2(src_path, target_npz)
++
++        val_rep = self.validator.validate(target_npz)
++        qual_rep = self.assessor.assess(target_npz, validation_report=val_rep)
++
++        d = np.load(target_npz, allow_pickle=False)
++        ts = np.asarray(d["timestamps"], dtype=np.float64) if "timestamps" in d else np.array([], dtype=np.float64)
++        j_names = [str(x) for x in d["joint_names"]] if "joint_names" in d else []
++        meta = EpisodeMetadata(
++            episode_id=ep_id,
++            schema_version=val_rep.schema_version,
++            recording_status=str(d.get("recording_status", "saved")),
++            task_label=str(d.get("task_label", "free_imitation")),
++            recording_conditions=str(d.get("recording_conditions", d.get("camera_metadata", "monocular_rgb_640x480"))),
++            coordinate_convention=str(d.get("coordinate_convention", COORDINATE_CONVENTION_SPEC)),
++            created_at_utc=str(d.get("created_at_utc", datetime.now(timezone.utc).isoformat())),
++            start_timestamp_s=float(ts[0]) if len(ts) > 0 else 0.0,
++            end_timestamp_s=float(ts[-1]) if len(ts) > 0 else 0.0,
++            duration_s=val_rep.duration_s,
++            frame_count=val_rep.num_frames,
++            paused_segments_count=int(d.get("paused_segments_count", 0)),
++            num_joints=val_rep.num_joints,
++            joint_names=j_names,
++            npz_filename=target_npz.name,
++            sha256_checksum=compute_file_sha256(target_npz),
++            validation=asdict(val_rep),
++            quality=asdict(qual_rep),
++        )
++
++        meta_path = self.episodes_dir / f"{ep_id}.meta.json"
++        meta_path.write_text(json.dumps(asdict(meta), indent=2), encoding="utf-8")
++        self.rebuild_manifest()
++        return meta
++
++    def rebuild_manifest(self) -> dict[str, object]:
++        """Scans all `*.meta.json` sidecars in `episodes/`, computes dataset statistics, and writes `manifest.json`."""
++        meta_files = sorted(self.episodes_dir.glob("*.meta.json"))
++        episodes: list[dict[str, object]] = []
++        for mf in meta_files:
++            episodes.append(json.loads(mf.read_text(encoding="utf-8")))
++
++        total_eps = len(episodes)
++        total_frames = sum(int(ep["frame_count"]) for ep in episodes)
++        total_dur = sum(float(ep["duration_s"]) for ep in episodes)
++        valid_eps = sum(1 for ep in episodes if bool(ep["validation"]["is_valid"]))
++        accepted_eps = [ep for ep in episodes if ep["quality"]["classification"] == "accepted"]
++        review_eps = [ep for ep in episodes if ep["quality"]["classification"] == "review_required"]
++        rejected_eps = [ep for ep in episodes if ep["quality"]["classification"] == "rejected"]
++
++        scores = [float(ep["quality"]["overall_score"]) for ep in episodes]
++        manifest = {
++            "dataset_schema_version": DATASET_SCHEMA_VERSION,
++            "supported_schema_versions": sorted(SUPPORTED_SCHEMA_VERSIONS),
++            "coordinate_convention": COORDINATE_CONVENTION_SPEC,
++            "total_episodes": total_eps,
++            "valid_episodes_count": valid_eps,
++            "accepted_episodes_count": len(accepted_eps),
++            "review_required_episodes_count": len(review_eps),
++            "rejected_episodes_count": len(rejected_eps),
++            "total_frames": total_frames,
++            "accepted_frames": sum(int(ep["frame_count"]) for ep in accepted_eps),
++            "total_duration_s": round(total_dur, 4),
++            "mean_quality_score": round(float(np.mean(scores)), 2) if scores else 0.0,
++            "episodes": episodes,
++        }
++        self.manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
++        return manifest
++
++    def export_accepted_dataset(
++        self,
++        export_dir: str | Path,
++        *,
++        include_review_required: bool = False,
++    ) -> dict[str, object]:
++        """Phase-8 Reproducible Export of Curated Episodes to a clean directory + consolidated ML-ready NPZ & JSON manifest."""
++        out_root = Path(export_dir)
++        out_eps_dir = out_root / "episodes"
++        out_eps_dir.mkdir(parents=True, exist_ok=True)
++
++        manifest = self.rebuild_manifest()
++        allowed_classes = {"accepted", "review_required"} if include_review_required else {"accepted"}
++
++        exported_episodes: list[dict[str, object]] = []
++        all_q_target: list[np.ndarray] = []
++        all_q_ref: list[np.ndarray] = []
++        all_v_ref: list[np.ndarray] = []
++        all_q_actual: list[np.ndarray] = []
++        all_q_dot_actual: list[np.ndarray] = []
++        all_pose_3d: list[np.ndarray] = []
++        all_pose_conf: list[np.ndarray] = []
++        all_timestamps: list[np.ndarray] = []
++        episode_boundaries: list[tuple[int, int]] = []
++        cursor = 0
++        joint_names_list: list[str] = []
++
++        for ep in manifest["episodes"]:
++            if not ep["validation"]["is_valid"]:
++                continue
++            if ep["quality"]["classification"] not in allowed_classes:
++                continue
++
++            src_npz = self.episodes_dir / ep["npz_filename"]
++            dst_npz = out_eps_dir / ep["npz_filename"]
++            shutil.copy2(src_npz, dst_npz)
++
++            src_meta = self.episodes_dir / f"{ep['episode_id']}.meta.json"
++            if src_meta.exists():
++                shutil.copy2(src_meta, out_eps_dir / src_meta.name)
++
++            d = np.load(src_npz, allow_pickle=False)
++            n = int(len(d["timestamps"]))
++            if not joint_names_list and "joint_names" in d:
++                joint_names_list = [str(x) for x in d["joint_names"]]
++
++            all_timestamps.append(np.asarray(d["timestamps"], dtype=np.float64))
++            all_q_target.append(np.asarray(d["q_target"], dtype=np.float32))
++            all_q_ref.append(np.asarray(d.get("q_ref", d.get("q_filtered", d["q_target"])), dtype=np.float32))
++            all_v_ref.append(np.asarray(d.get("v_ref", np.zeros_like(d["q_actual"])), dtype=np.float32))
++            all_q_actual.append(np.asarray(d["q_actual"], dtype=np.float32))
++            all_q_dot_actual.append(np.asarray(d.get("q_dot_actual", np.zeros_like(d["q_actual"])), dtype=np.float32))
++            all_pose_3d.append(np.asarray(d["human_pose_3d"], dtype=np.float32))
++            all_pose_conf.append(np.asarray(d.get("pose_confidence", d.get("pose_visibility", np.ones((n, 33)))), dtype=np.float32))
++
++            episode_boundaries.append((cursor, cursor + n))
++            cursor += n
++            exported_episodes.append(ep)
++
++        consolidated_npz_path = out_root / "consolidated_dataset.npz"
++        n_j = len(joint_names_list) if joint_names_list else 39
++        np.savez_compressed(
++            consolidated_npz_path,
++            schema_version=np.array(DATASET_SCHEMA_VERSION),
++            coordinate_convention=np.array(COORDINATE_CONVENTION_SPEC),
++            joint_names=np.array(joint_names_list),
++            episode_ids=np.array([ep["episode_id"] for ep in exported_episodes]),
++            episode_boundaries=np.array(episode_boundaries, dtype=np.int32) if episode_boundaries else np.empty((0, 2), dtype=np.int32),
++            timestamps=np.concatenate(all_timestamps) if all_timestamps else np.empty((0,), dtype=np.float64),
++            human_pose_3d=np.concatenate(all_pose_3d) if all_pose_3d else np.empty((0, 33, 3), dtype=np.float32),
++            pose_confidence=np.concatenate(all_pose_conf) if all_pose_conf else np.empty((0, 33), dtype=np.float32),
++            q_target=np.concatenate(all_q_target) if all_q_target else np.empty((0, n_j), dtype=np.float32),
++            q_ref=np.concatenate(all_q_ref) if all_q_ref else np.empty((0, n_j), dtype=np.float32),
++            v_ref=np.concatenate(all_v_ref) if all_v_ref else np.empty((0, n_j), dtype=np.float32),
++            q_actual=np.concatenate(all_q_actual) if all_q_actual else np.empty((0, n_j), dtype=np.float32),
++            q_dot_actual=np.concatenate(all_q_dot_actual) if all_q_dot_actual else np.empty((0, n_j), dtype=np.float32),
++        )
++
++        export_manifest = {
++            "dataset_schema_version": DATASET_SCHEMA_VERSION,
++            "coordinate_convention": COORDINATE_CONVENTION_SPEC,
++            "exported_episodes_count": len(exported_episodes),
++            "exported_frames_count": cursor,
++            "consolidated_npz": consolidated_npz_path.name,
++            "consolidated_sha256": compute_file_sha256(consolidated_npz_path),
++            "episodes": exported_episodes,
++        }
++        export_manifest_path = out_root / "export_manifest.json"
++        export_manifest_path.write_text(json.dumps(export_manifest, indent=2), encoding="utf-8")
++        return export_manifest
+diff --git a/src/imitation/metrics.py b/src/imitation/metrics.py
+index 72e0be2..608ca97 100644
+--- a/src/imitation/metrics.py
++++ b/src/imitation/metrics.py
+@@ -3,11 +3,21 @@
+ from __future__ import annotations
+ 
+ from collections import deque
+-from dataclasses import dataclass, field
++from dataclasses import asdict, dataclass, field
++from datetime import datetime, timezone
++import json
+ from pathlib import Path
+ import time
++import uuid
+ import numpy as np
+ 
++from imitation.dataset import (
++    COORDINATE_CONVENTION_SPEC,
++    DATASET_SCHEMA_VERSION,
++    DemonstrationQualityAssessor,
++    EpisodeValidator,
++)
++
+ 
+ @dataclass
+ class FrameMetrics:
+@@ -284,34 +294,147 @@ class MetricsTracker:
+ 
+ @dataclass
+ class TrajectoryRecorder:
+-    """Episode-based synchronized dataset recorder with trajectory reference states, velocities, and replan/rejection telemetry."""
++    """Versioned Schema v2.0 Demonstration Episode Recorder with Full Lifecycle State Machine.
++
++    Lifecycle States (`status`):
++      - `"idle"` (initial state, automatically transitions to `"recording"` on `start()` or first `append()`)
++      - `"recording"` (actively appending synchronized frames)
++      - `"paused"` (`append()` is a clean no-op until `resume()` is called)
++      - `"stopped"` (recording finalized, ready to `save()` or `discard()`)
++      - `"saved"` (persisted to `.npz` + `.meta.json`)
++      - `"discarded"` (buffers cleared without writing to disk)
++    """
+ 
+     joint_names: list[str]
+     task_label: str = "free_imitation"
+     camera_metadata: str = "monocular_rgb_640x480"
++    recording_conditions: str = "single_camera_monocular_cpu"
++    episode_id: str = field(
++        default_factory=lambda: f"ep_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
++    )
++    schema_version: str = DATASET_SCHEMA_VERSION
++    coordinate_convention: str = COORDINATE_CONVENTION_SPEC
++    status: str = "recording"
++    created_at_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
++    paused_segments_count: int = 0
++
+     timestamps: list[float] = field(default_factory=list)
+     control_timestamps: list[float] = field(default_factory=list)
++    frame_indices: list[int] = field(default_factory=list)
+     human_pose_3d: list[np.ndarray] = field(default_factory=list)
++    human_pose_2d: list[np.ndarray] = field(default_factory=list)
++    pose_confidence: list[np.ndarray] = field(default_factory=list)
+     pose_visibility: list[np.ndarray] = field(default_factory=list)
+     left_hand_3d: list[np.ndarray] = field(default_factory=list)
+     right_hand_3d: list[np.ndarray] = field(default_factory=list)
++    hand_scores: list[np.ndarray] = field(default_factory=list)
++
+     q_target: list[np.ndarray] = field(default_factory=list)  # Raw IK targets
++    ik_error_m: list[float] = field(default_factory=list)
++    ik_orientation_error_rad: list[float] = field(default_factory=list)
++
+     q_filtered: list[np.ndarray] = field(default_factory=list)  # Generated trajectory reference position (q_ref)
+     v_ref: list[np.ndarray] = field(default_factory=list)  # Generated trajectory reference velocity (v_ref)
++    a_ref: list[np.ndarray] = field(default_factory=list)  # Generated trajectory reference acceleration (a_ref)
++    j_ref: list[np.ndarray] = field(default_factory=list)  # Generated trajectory reference jerk (j_ref)
++
++    q_ctrl_cmd: list[np.ndarray] = field(default_factory=list)  # Controller actuator target command
++    applied_torques_nm: list[np.ndarray] = field(default_factory=list)  # Controller PD torques (Nm)
++    controller_saturation_ratio: list[float] = field(default_factory=list)
++
+     q_actual: list[np.ndarray] = field(default_factory=list)  # Actual simulated robot joint position
+     q_dot_actual: list[np.ndarray] = field(default_factory=list)  # Actual simulated robot joint velocity
+     tracking_error_rad: list[np.ndarray] = field(default_factory=list)  # Per-joint tracking error (q_ref - q_actual)
+     joint_confidence: list[np.ndarray] = field(default_factory=list)  # Per-joint perception confidence
++
+     replan_event: list[bool] = field(default_factory=list)
+     rejected_target_event: list[bool] = field(default_factory=list)
+-    controller_saturation_ratio: list[float] = field(default_factory=list)
++    limit_clipped_count: list[int] = field(default_factory=list)
++    velocity_limited: list[bool] = field(default_factory=list)
++    acceleration_limited: list[bool] = field(default_factory=list)
++    jerk_limited: list[bool] = field(default_factory=list)
++    degradation_mode: list[str] = field(default_factory=list)
++
+     grip_aperture: list[np.ndarray] = field(default_factory=list)  # (2,) [left_grip_ratio, right_grip_ratio]
+     finger_forces_n: list[np.ndarray] = field(default_factory=list)  # (10,) virtual impedance proxy in N
+     simulated_contact_forces_n: list[np.ndarray] = field(default_factory=list)  # (2,) real MuJoCo contact force in N
+-    ik_error_m: list[float] = field(default_factory=list)
+     occlusion_flag: list[bool] = field(default_factory=list)
+     sample_valid: list[bool] = field(default_factory=list)
+ 
++    def start(self, task_label: str | None = None, recording_conditions: str | None = None) -> None:
++        """Starts or restarts a clean episode recording lifecycle."""
++        self._clear_buffers()
++        if task_label is not None:
++            self.task_label = task_label
++        if recording_conditions is not None:
++            self.recording_conditions = recording_conditions
++        self.episode_id = f"ep_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
++        self.created_at_utc = datetime.now(timezone.utc).isoformat()
++        self.paused_segments_count = 0
++        self.status = "recording"
++
++    def pause(self) -> None:
++        """Pauses recording; subsequent `append()` calls are ignored until `resume()`."""
++        if self.status == "recording":
++            self.status = "paused"
++            self.paused_segments_count += 1
++
++    def resume(self) -> None:
++        """Resumes a paused recording."""
++        if self.status == "paused":
++            self.status = "recording"
++
++    def stop(self) -> None:
++        """Stops recording and freezes buffers prior to `save()` or `discard()`."""
++        if self.status in ("recording", "paused"):
++            self.status = "stopped"
++
++    def discard(self) -> None:
++        """Explicitly discards the current in-memory recording without writing to disk."""
++        self._clear_buffers()
++        self.status = "discarded"
++
++    def _clear_buffers(self) -> None:
++        for lst in (
++            self.timestamps,
++            self.control_timestamps,
++            self.frame_indices,
++            self.human_pose_3d,
++            self.human_pose_2d,
++            self.pose_confidence,
++            self.pose_visibility,
++            self.left_hand_3d,
++            self.right_hand_3d,
++            self.hand_scores,
++            self.q_target,
++            self.ik_error_m,
++            self.ik_orientation_error_rad,
++            self.q_filtered,
++            self.v_ref,
++            self.a_ref,
++            self.j_ref,
++            self.q_ctrl_cmd,
++            self.applied_torques_nm,
++            self.controller_saturation_ratio,
++            self.q_actual,
++            self.q_dot_actual,
++            self.tracking_error_rad,
++            self.joint_confidence,
++            self.replan_event,
++            self.rejected_target_event,
++            self.limit_clipped_count,
++            self.velocity_limited,
++            self.acceleration_limited,
++            self.jerk_limited,
++            self.degradation_mode,
++            self.grip_aperture,
++            self.finger_forces_n,
++            self.simulated_contact_forces_n,
++            self.occlusion_flag,
++            self.sample_valid,
++        ):
++            lst.clear()
++
+     def append(
+         self,
+         timestamp: float,
+@@ -321,17 +444,32 @@ class TrajectoryRecorder:
+         ik_error_m: float,
+         occlusion_flag: bool,
+         *,
++        frame_index: int | None = None,
+         control_timestamp: float | None = None,
++        pose_2d: np.ndarray | None = None,
++        pose_conf: np.ndarray | None = None,
+         pose_vis: np.ndarray | None = None,
+         left_hand_pts: np.ndarray | None = None,
+         right_hand_pts: np.ndarray | None = None,
++        left_hand_score: float = 0.0,
++        right_hand_score: float = 0.0,
++        ik_orientation_error_rad: float = 0.0,
+         q_filtered: np.ndarray | None = None,
+         v_ref: np.ndarray | None = None,
++        a_ref: np.ndarray | None = None,
++        j_ref: np.ndarray | None = None,
++        q_ctrl_cmd: np.ndarray | None = None,
++        applied_torques_nm: np.ndarray | None = None,
+         q_dot_actual: np.ndarray | None = None,
+         tracking_error_rad: np.ndarray | None = None,
+         joint_confidence: np.ndarray | None = None,
+         replan_event: bool = False,
+         rejected_target_event: bool = False,
++        limit_clipped_count: int = 0,
++        velocity_limited: bool = False,
++        acceleration_limited: bool = False,
++        jerk_limited: bool = False,
++        degradation_mode: str = "nominal",
+         controller_saturation_ratio: float = 0.0,
+         left_grip_ratio: float = 0.0,
+         right_grip_ratio: float = 0.0,
+@@ -340,9 +478,15 @@ class TrajectoryRecorder:
+         left_sim_contact_n: float = 0.0,
+         right_sim_contact_n: float = 0.0,
+         tracking_valid: bool = True,
+-    ) -> None:
++    ) -> bool:
++        """Appends one synchronized sample when `status == 'recording'`. Returns False if paused/stopped/discarded."""
++        if self.status != "recording":
++            return False
++
+         self.timestamps.append(float(timestamp))
+         self.control_timestamps.append(float(timestamp if control_timestamp is None else control_timestamp))
++        self.frame_indices.append(int(len(self.timestamps) - 1 if frame_index is None else frame_index))
++
+         if pose_3d is None:
+             self.human_pose_3d.append(np.full((33, 3), np.nan, dtype=np.float32))
+             is_pose_finite = False
+@@ -351,41 +495,68 @@ class TrajectoryRecorder:
+             self.human_pose_3d.append(p_arr)
+             is_pose_finite = bool(np.all(np.isfinite(p_arr)))
+ 
+-        self.pose_visibility.append(
+-            np.zeros(33, dtype=np.float32) if pose_vis is None else np.asarray(pose_vis, dtype=np.float32)
++        self.human_pose_2d.append(
++            np.full((33, 3), np.nan, dtype=np.float32) if pose_2d is None else np.asarray(pose_2d, dtype=np.float32)
+         )
++        p_vis_arr = np.zeros(33, dtype=np.float32) if pose_vis is None else np.asarray(pose_vis, dtype=np.float32)
++        p_conf_arr = p_vis_arr.copy() if pose_conf is None else np.asarray(pose_conf, dtype=np.float32)
++        self.pose_visibility.append(p_vis_arr)
++        self.pose_confidence.append(p_conf_arr)
++
+         self.left_hand_3d.append(
+             np.full((21, 3), np.nan, dtype=np.float32) if left_hand_pts is None else np.asarray(left_hand_pts, dtype=np.float32)
+         )
+         self.right_hand_3d.append(
+             np.full((21, 3), np.nan, dtype=np.float32) if right_hand_pts is None else np.asarray(right_hand_pts, dtype=np.float32)
+         )
++        lh_sc = float(left_hand_score) if left_hand_pts is not None and left_hand_score == 0.0 else float(left_hand_score)
++        if left_hand_pts is not None and lh_sc == 0.0:
++            lh_sc = 0.95
++        rh_sc = float(right_hand_score)
++        if right_hand_pts is not None and rh_sc == 0.0:
++            rh_sc = 0.95
++        self.hand_scores.append(np.array([lh_sc, rh_sc], dtype=np.float32))
+ 
+         qt = np.asarray(q_target, dtype=np.float32)
+         qa = np.asarray(q_actual, dtype=np.float32)
+         qf = qt.copy() if q_filtered is None else np.asarray(q_filtered, dtype=np.float32)
+         vr = np.zeros_like(qf) if v_ref is None else np.asarray(v_ref, dtype=np.float32)
++        ar = np.zeros_like(qf) if a_ref is None else np.asarray(a_ref, dtype=np.float32)
++        jr = np.zeros_like(qf) if j_ref is None else np.asarray(j_ref, dtype=np.float32)
++        qcmd = qf.copy() if q_ctrl_cmd is None else np.asarray(q_ctrl_cmd, dtype=np.float32)
++        tau = np.zeros_like(qa) if applied_torques_nm is None else np.asarray(applied_torques_nm, dtype=np.float32)
+         qd = np.zeros_like(qa) if q_dot_actual is None else np.asarray(q_dot_actual, dtype=np.float32)
+         terr = (qf - qa) if tracking_error_rad is None else np.asarray(tracking_error_rad, dtype=np.float32)
+         jconf = np.ones_like(qt) if joint_confidence is None else np.asarray(joint_confidence, dtype=np.float32)
+ 
+         self.q_target.append(qt)
++        self.ik_error_m.append(float(ik_error_m))
++        self.ik_orientation_error_rad.append(float(ik_orientation_error_rad))
+         self.q_filtered.append(qf)
+         self.v_ref.append(vr)
++        self.a_ref.append(ar)
++        self.j_ref.append(jr)
++        self.q_ctrl_cmd.append(qcmd)
++        self.applied_torques_nm.append(tau)
++        self.controller_saturation_ratio.append(float(controller_saturation_ratio))
+         self.q_actual.append(qa)
+         self.q_dot_actual.append(qd)
+         self.tracking_error_rad.append(terr)
+         self.joint_confidence.append(jconf)
++
+         self.replan_event.append(bool(replan_event))
+         self.rejected_target_event.append(bool(rejected_target_event))
+-        self.controller_saturation_ratio.append(float(controller_saturation_ratio))
++        self.limit_clipped_count.append(int(limit_clipped_count))
++        self.velocity_limited.append(bool(velocity_limited))
++        self.acceleration_limited.append(bool(acceleration_limited))
++        self.jerk_limited.append(bool(jerk_limited))
++        self.degradation_mode.append(str(degradation_mode))
+ 
+         self.grip_aperture.append(np.array([left_grip_ratio, right_grip_ratio], dtype=np.float32))
+         lf = np.zeros(5, dtype=np.float32) if left_finger_forces_n is None else np.asarray(left_finger_forces_n, dtype=np.float32)
+         rf = np.zeros(5, dtype=np.float32) if right_finger_forces_n is None else np.asarray(right_finger_forces_n, dtype=np.float32)
+         self.finger_forces_n.append(np.concatenate([lf, rf]))
+         self.simulated_contact_forces_n.append(np.array([left_sim_contact_n, right_sim_contact_n], dtype=np.float32))
+-        self.ik_error_m.append(float(ik_error_m))
+         self.occlusion_flag.append(bool(occlusion_flag))
+ 
+         valid = bool(
+@@ -396,70 +567,139 @@ class TrajectoryRecorder:
+             and ik_error_m < 0.15
+         )
+         self.sample_valid.append(valid)
++        return True
+ 
+-    def save(self, path: str | Path) -> Path:
++    def save(
++        self,
++        path: str | Path,
++        *,
++        allow_overwrite: bool = True,
++        write_meta_json: bool = True,
++    ) -> Path:
++        """Saves Schema v2.0 `.npz` file and optional `.meta.json` sidecar with validation & quality assessment."""
++        if self.status == "discarded":
++            raise RuntimeError("Cannot save a discarded TrajectoryRecorder episode.")
+         out = Path(path)
++        if out.exists() and not allow_overwrite:
++            raise FileExistsError(f"Episode file already exists: {out}")
+         out.parent.mkdir(parents=True, exist_ok=True)
+         n_j = len(self.joint_names)
++        self.status = "saved"
++
+         np.savez_compressed(
+             out,
++            schema_version=np.array(self.schema_version),
++            episode_id=np.array(self.episode_id),
++            recording_status=np.array(self.status),
++            created_at_utc=np.array(self.created_at_utc),
++            coordinate_convention=np.array(self.coordinate_convention),
++            recording_conditions=np.array(self.recording_conditions),
++            paused_segments_count=np.array(self.paused_segments_count, dtype=np.int32),
+             joint_names=np.array(self.joint_names),
+             task_label=np.array(self.task_label),
+             camera_metadata=np.array(self.camera_metadata),
+             timestamps=np.array(self.timestamps, dtype=np.float64),
+             control_timestamps=np.array(self.control_timestamps, dtype=np.float64),
++            frame_indices=np.array(self.frame_indices, dtype=np.int32),
+             human_pose_3d=np.stack(self.human_pose_3d) if self.human_pose_3d else np.empty((0, 33, 3), dtype=np.float32),
++            human_pose_2d=np.stack(self.human_pose_2d) if self.human_pose_2d else np.empty((0, 33, 3), dtype=np.float32),
++            pose_confidence=np.stack(self.pose_confidence) if self.pose_confidence else np.empty((0, 33), dtype=np.float32),
+             pose_visibility=np.stack(self.pose_visibility) if self.pose_visibility else np.empty((0, 33), dtype=np.float32),
+             left_hand_3d=np.stack(self.left_hand_3d) if self.left_hand_3d else np.empty((0, 21, 3), dtype=np.float32),
+             right_hand_3d=np.stack(self.right_hand_3d) if self.right_hand_3d else np.empty((0, 21, 3), dtype=np.float32),
++            hand_scores=np.stack(self.hand_scores) if self.hand_scores else np.empty((0, 2), dtype=np.float32),
+             q_target=np.stack(self.q_target) if self.q_target else np.empty((0, n_j), dtype=np.float32),
++            ik_error_m=np.array(self.ik_error_m, dtype=np.float32),
++            ik_orientation_error_rad=np.array(self.ik_orientation_error_rad, dtype=np.float32),
+             q_filtered=np.stack(self.q_filtered) if self.q_filtered else np.empty((0, n_j), dtype=np.float32),
+             q_ref=np.stack(self.q_filtered) if self.q_filtered else np.empty((0, n_j), dtype=np.float32),
+             v_ref=np.stack(self.v_ref) if self.v_ref else np.empty((0, n_j), dtype=np.float32),
++            a_ref=np.stack(self.a_ref) if self.a_ref else np.empty((0, n_j), dtype=np.float32),
++            j_ref=np.stack(self.j_ref) if self.j_ref else np.empty((0, n_j), dtype=np.float32),
++            q_ctrl_cmd=np.stack(self.q_ctrl_cmd) if self.q_ctrl_cmd else np.empty((0, n_j), dtype=np.float32),
++            applied_torques_nm=np.stack(self.applied_torques_nm) if self.applied_torques_nm else np.empty((0, n_j), dtype=np.float32),
++            controller_saturation_ratio=np.array(self.controller_saturation_ratio, dtype=np.float32),
+             q_actual=np.stack(self.q_actual) if self.q_actual else np.empty((0, n_j), dtype=np.float32),
+             q_dot_actual=np.stack(self.q_dot_actual) if self.q_dot_actual else np.empty((0, n_j), dtype=np.float32),
+             tracking_error_rad=np.stack(self.tracking_error_rad) if self.tracking_error_rad else np.empty((0, n_j), dtype=np.float32),
+             joint_confidence=np.stack(self.joint_confidence) if self.joint_confidence else np.empty((0, n_j), dtype=np.float32),
+             replan_event=np.array(self.replan_event, dtype=bool),
+             rejected_target_event=np.array(self.rejected_target_event, dtype=bool),
+-            controller_saturation_ratio=np.array(self.controller_saturation_ratio, dtype=np.float32),
++            limit_clipped_count=np.array(self.limit_clipped_count, dtype=np.int32),
++            velocity_limited=np.array(self.velocity_limited, dtype=bool),
++            acceleration_limited=np.array(self.acceleration_limited, dtype=bool),
++            jerk_limited=np.array(self.jerk_limited, dtype=bool),
++            degradation_mode=np.array(self.degradation_mode),
+             grip_aperture=np.stack(self.grip_aperture) if self.grip_aperture else np.empty((0, 2), dtype=np.float32),
+             finger_forces_n=np.stack(self.finger_forces_n) if self.finger_forces_n else np.empty((0, 10), dtype=np.float32),
+             simulated_contact_forces_n=(
+                 np.stack(self.simulated_contact_forces_n) if self.simulated_contact_forces_n else np.empty((0, 2), dtype=np.float32)
+             ),
+-            ik_error_m=np.array(self.ik_error_m, dtype=np.float32),
+             occlusion_flag=np.array(self.occlusion_flag, dtype=bool),
+             sample_valid=np.array(self.sample_valid, dtype=bool),
+         )
++
++        if write_meta_json:
++            val_rep = EpisodeValidator(expected_joint_names=self.joint_names).validate(out)
++            qual_rep = DemonstrationQualityAssessor().assess(out, validation_report=val_rep)
++            meta_p = out.with_suffix(".meta.json")
++            meta_payload = {
++                "episode_id": self.episode_id,
++                "schema_version": self.schema_version,
++                "recording_status": self.status,
++                "task_label": self.task_label,
++                "recording_conditions": self.recording_conditions,
++                "coordinate_convention": self.coordinate_convention,
++                "created_at_utc": self.created_at_utc,
++                "start_timestamp_s": float(self.timestamps[0]) if self.timestamps else 0.0,
++                "end_timestamp_s": float(self.timestamps[-1]) if self.timestamps else 0.0,
++                "duration_s": val_rep.duration_s,
++                "frame_count": val_rep.num_frames,
++                "paused_segments_count": self.paused_segments_count,
++                "num_joints": n_j,
++                " validation": asdict(val_rep),
++                "validation": asdict(val_rep),
++                "quality": asdict(qual_rep),
++            }
++            meta_payload.pop(" validation", None)
++            meta_p.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
++
+         return out
+ 
+     @staticmethod
+     def validate_episode(path: str | Path) -> dict[str, object]:
+-        """Validates a recorded `.npz` episode file for synchronization, monotonicity, and valid sample ratio."""
++        """Validates a recorded `.npz` episode file using `EpisodeValidator` and `DemonstrationQualityAssessor`."""
++        val_rep = EpisodeValidator().validate(path)
++        qual_rep = DemonstrationQualityAssessor().assess(path, validation_report=val_rep)
+         d = np.load(Path(path), allow_pickle=False)
+-        ts = d["timestamps"]
+-        q_act = d["q_actual"]
+-        n = len(ts)
+-        monotonic = bool(n <= 1 or np.all(np.diff(ts) >= -1e-9))
+-        valid_mask = d["sample_valid"] if "sample_valid" in d else np.ones(n, dtype=bool)
++        valid_mask = d["sample_valid"] if "sample_valid" in d else np.ones(val_rep.num_frames, dtype=bool)
+         return {
+-            "num_frames": n,
+-            "num_joints": int(q_act.shape[1]) if q_act.ndim == 2 else 0,
+-            "timestamps_monotonic": monotonic,
+-            "valid_sample_ratio": float(np.mean(valid_mask)) if n > 0 else 0.0,
++            "episode_id": val_rep.episode_id,
++            "schema_version": val_rep.schema_version,
++            "version_compatible": val_rep.version_compatible,
++            "is_valid": val_rep.is_valid,
++            "num_frames": val_rep.num_frames,
++            "num_joints": val_rep.num_joints,
++            "duration_s": val_rep.duration_s,
++            "timestamps_monotonic": val_rep.timestamps_monotonic,
++            "duplicate_timestamp_count": val_rep.duplicate_timestamp_count,
++            "valid_sample_ratio": float(np.mean(valid_mask)) if val_rep.num_frames > 0 else 0.0,
+             "has_hand_landmarks": "left_hand_3d" in d and "right_hand_3d" in d,
+-            "has_filtered_targets": "q_filtered" in d,
++            "has_filtered_targets": "q_filtered" in d or "q_ref" in d,
+             "has_reference_velocity": "v_ref" in d,
++            "has_controller_commands": "q_ctrl_cmd" in d and "applied_torques_nm" in d,
++            "errors": val_rep.errors,
++            "warnings": val_rep.warnings,
++            "quality_classification": qual_rep.classification,
++            "quality_score": qual_rep.overall_score,
+         }
+ 
+ 
+ def save_trajectory_comparison_plot(npz_path: str | Path, output_png: str | Path) -> Path:
+-    """Generates a 4-panel visual comparison plot of:
+-    1. Raw IK target (`q_target`)
+-    2. Generated trajectory reference (`q_ref` / `q_filtered`)
+-    3. Actual simulated joint position (`q_actual`)
+-    Plus replan/rejection event markers and tracking RMSE annotations.
++    """Generates a 6-panel Phase-7 Episode Audit & Replay Visualization Plot:
++    Panels 1-4: Target Joint Positions (`q_target`) vs Reference Trajectory (`q_ref`) vs Actual Simulator Positions (`q_actual`)
++    Panel 5: RMS Tracking Error (`||q_ref - q_actual||`) & IK Error (`ik_error_m`) over time
++    Panel 6: Mean Perception Confidence & Safety Events (Replans, Rejected Targets, Occlusion, Saturation)
+     """
+     d = np.load(Path(npz_path), allow_pickle=False)
+     ts = d["timestamps"]
+@@ -468,36 +708,50 @@ def save_trajectory_comparison_plot(npz_path: str | Path, output_png: str | Path
+     qa = d["q_actual"]
+     replans = d["replan_event"] if "replan_event" in d else np.zeros(len(ts), dtype=bool)
+     rejects = d["rejected_target_event"] if "rejected_target_event" in d else np.zeros(len(ts), dtype=bool)
++    occlusions = d["occlusion_flag"] if "occlusion_flag" in d else np.zeros(len(ts), dtype=bool)
++    sat_ratio = d["controller_saturation_ratio"] if "controller_saturation_ratio" in d else np.zeros(len(ts), dtype=np.float32)
++    ik_err = d["ik_error_m"] if "ik_error_m" in d else np.zeros(len(ts), dtype=np.float32)
++    p_conf = (
++        np.nanmean(d["pose_confidence"], axis=1)
++        if "pose_confidence" in d and d["pose_confidence"].ndim == 2
++        else (
++            np.nanmean(d["pose_visibility"], axis=1)
++            if "pose_visibility" in d and d["pose_visibility"].ndim == 2
++            else np.ones(len(ts), dtype=np.float32)
++        )
++    )
+     names = [str(x) for x in d["joint_names"]]
++    schema_v = str(d["schema_version"]) if "schema_version" in d else "1.0"
++    ep_id = str(d["episode_id"]) if "episode_id" in d else Path(npz_path).stem
+ 
+     import cv2
+ 
+-    w, h = 1140, 740
++    w, h = 1180, 980
+     canvas = np.full((h, w, 3), (24, 26, 32), dtype=np.uint8)
+     cv2.putText(
+         canvas,
+-        "TRAJECTORY AUDIT: RAW IK TARGET vs GENERATED REFERENCE vs ACTUAL ROBOT JOINTS",
+-        (24, 34),
++        f"DEMONSTRATION EPISODE AUDIT (Schema v{schema_v} | {ep_id}): TARGET vs REFERENCE vs ACTUAL + SAFETY",
++        (24, 32),
+         cv2.FONT_HERSHEY_SIMPLEX,
+-        0.62,
++        0.56,
+         (235, 240, 250),
+         2,
+         cv2.LINE_AA,
+     )
+ 
+     # Legend
+-    cv2.line(canvas, (24, 54), (60, 54), (80, 150, 255), 2, cv2.LINE_AA)
+-    cv2.putText(canvas, "Raw IK Target (q_target)", (68, 59), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (80, 150, 255), 1, cv2.LINE_AA)
+-    cv2.line(canvas, (285, 54), (321, 54), (255, 200, 60), 2, cv2.LINE_AA)
+-    cv2.putText(canvas, "Generated Trajectory Ref (q_ref)", (329, 59), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 200, 60), 1, cv2.LINE_AA)
+-    cv2.line(canvas, (600, 54), (636, 54), (90, 240, 130), 2, cv2.LINE_AA)
+-    cv2.putText(canvas, "Actual Simulated Joint (q_actual)", (644, 59), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (90, 240, 130), 1, cv2.LINE_AA)
++    cv2.line(canvas, (24, 52), (58, 52), (80, 150, 255), 2, cv2.LINE_AA)
++    cv2.putText(canvas, "IK Target (q_target)", (64, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 150, 255), 1, cv2.LINE_AA)
++    cv2.line(canvas, (235, 52), (269, 52), (255, 200, 60), 2, cv2.LINE_AA)
++    cv2.putText(canvas, "Trajectory Ref (q_ref)", (275, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 200, 60), 1, cv2.LINE_AA)
++    cv2.line(canvas, (465, 52), (499, 52), (90, 240, 130), 2, cv2.LINE_AA)
++    cv2.putText(canvas, "Actual Sim (q_actual)", (505, 57), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (90, 240, 130), 1, cv2.LINE_AA)
+     cv2.putText(
+         canvas,
+-        f"Replans: {int(np.sum(replans))} | Rejected Jumps: {int(np.sum(rejects))}",
+-        (915, 59),
++        f"Frames: {len(ts)} | Replans: {int(np.sum(replans))} | Rejected: {int(np.sum(rejects))} | Occluded: {int(np.sum(occlusions))}",
++        (700, 57),
+         cv2.FONT_HERSHEY_SIMPLEX,
+-        0.42,
++        0.41,
+         (200, 210, 225),
+         1,
+         cv2.LINE_AA,
+@@ -508,8 +762,8 @@ def save_trajectory_comparison_plot(npz_path: str | Path, output_png: str | Path
+ 
+     n = len(ts)
+     for row, j_idx in enumerate(plot_idxs):
+-        y0 = 80 + row * 156
+-        y1 = y0 + 132
++        y0 = 74 + row * 144
++        y1 = y0 + 124
+         x0, x1 = 70, w - 30
+         cv2.rectangle(canvas, (x0, y0), (x1, y1), (36, 40, 48), -1)
+         cv2.rectangle(canvas, (x0, y0), (x1, y1), (70, 75, 88), 1)
+@@ -520,9 +774,9 @@ def save_trajectory_comparison_plot(npz_path: str | Path, output_png: str | Path
+         cv2.putText(
+             canvas,
+             f"{j_name}  (Ref->Actual RMSE: {rmse_ref:.4f} rad | RawIK->Actual RMSE: {rmse_ik:.4f} rad)",
+-            (x0 + 10, y0 + 20),
++            (x0 + 10, y0 + 19),
+             cv2.FONT_HERSHEY_SIMPLEX,
+-            0.45,
++            0.44,
+             (215, 220, 235),
+             1,
+             cv2.LINE_AA,
+@@ -536,13 +790,67 @@ def save_trajectory_comparison_plot(npz_path: str | Path, output_png: str | Path
+ 
+             def to_pts(series: np.ndarray) -> np.ndarray:
+                 xs = np.linspace(x0 + 8, x1 - 8, n).astype(np.int32)
+-                ys = (y1 - 10 - ((series - vmin) / (vmax - vmin)) * (y1 - y0 - 34)).astype(np.int32)
++                ys = (y1 - 8 - ((series - vmin) / (vmax - vmin)) * (y1 - y0 - 30)).astype(np.int32)
+                 return np.column_stack([xs, ys]).reshape(-1, 1, 2)
+ 
+             cv2.polylines(canvas, [to_pts(qt[:, j_idx])], False, (80, 150, 255), 1, cv2.LINE_AA)
+             cv2.polylines(canvas, [to_pts(qf[:, j_idx])], False, (255, 200, 60), 2, cv2.LINE_AA)
+             cv2.polylines(canvas, [to_pts(qa[:, j_idx])], False, (90, 240, 130), 2, cv2.LINE_AA)
+ 
++    # Panel 5: Per-frame Tracking Error RMSE & IK Position Error
++    y0_5, y1_5 = 652, 782
++    x0, x1 = 70, w - 30
++    cv2.rectangle(canvas, (x0, y0_5), (x1, y1_5), (36, 40, 48), -1)
++    cv2.rectangle(canvas, (x0, y0_5), (x1, y1_5), (70, 75, 88), 1)
++    frame_track_rmse = np.sqrt(np.mean((qf - qa) ** 2, axis=1)) if n > 0 else np.zeros(0)
++    mean_tr_rmse = float(np.mean(frame_track_rmse)) if n > 0 else 0.0
++    mean_ik_cm = float(np.mean(ik_err) * 100.0) if n > 0 else 0.0
++    cv2.putText(
++        canvas,
++        f"Tracking Error RMSE (cyan, mean={mean_tr_rmse:.4f} rad) & IK Wrist Error (magenta, mean={mean_ik_cm:.2f} cm)",
++        (x0 + 10, y0_5 + 19),
++        cv2.FONT_HERSHEY_SIMPLEX,
++        0.44,
++        (215, 220, 235),
++        1,
++        cv2.LINE_AA,
++    )
++    if n >= 2:
++        xs = np.linspace(x0 + 8, x1 - 8, n).astype(np.int32)
++        emax = max(float(np.max(frame_track_rmse)), float(np.max(ik_err)), 0.05) * 1.15
++        ys_tr = (y1_5 - 8 - np.clip(frame_track_rmse / emax, 0.0, 1.0) * (y1_5 - y0_5 - 30)).astype(np.int32)
++        ys_ik = (y1_5 - 8 - np.clip(ik_err / emax, 0.0, 1.0) * (y1_5 - y0_5 - 30)).astype(np.int32)
++        cv2.polylines(canvas, [np.column_stack([xs, ys_tr]).reshape(-1, 1, 2)], False, (255, 220, 80), 2, cv2.LINE_AA)
++        cv2.polylines(canvas, [np.column_stack([xs, ys_ik]).reshape(-1, 1, 2)], False, (230, 110, 255), 1, cv2.LINE_AA)
++
++    # Panel 6: Perception Confidence & Safety Events (Replans, Rejections, Saturation, Occlusion)
++    y0_6, y1_6 = 804, 944
++    cv2.rectangle(canvas, (x0, y0_6), (x1, y1_6), (36, 40, 48), -1)
++    cv2.rectangle(canvas, (x0, y0_6), (x1, y1_6), (70, 75, 88), 1)
++    mean_c = float(np.nanmean(p_conf)) if n > 0 else 0.0
++    cv2.putText(
++        canvas,
++        f"Perception Confidence (green, mean={mean_c:.2f}) | Actuator Saturation (orange) | Safety Events (red=reject/occ, blue=replan)",
++        (x0 + 10, y0_6 + 19),
++        cv2.FONT_HERSHEY_SIMPLEX,
++        0.43,
++        (215, 220, 235),
++        1,
++        cv2.LINE_AA,
++    )
++    if n >= 2:
++        xs = np.linspace(x0 + 8, x1 - 8, n).astype(np.int32)
++        conf_clean = np.clip(np.nan_to_num(p_conf, nan=0.0), 0.0, 1.0)
++        ys_conf = (y1_6 - 10 - conf_clean * (y1_6 - y0_6 - 34)).astype(np.int32)
++        ys_sat = (y1_6 - 10 - np.clip(sat_ratio, 0.0, 1.0) * (y1_6 - y0_6 - 34)).astype(np.int32)
++        cv2.polylines(canvas, [np.column_stack([xs, ys_conf]).reshape(-1, 1, 2)], False, (100, 240, 140), 2, cv2.LINE_AA)
++        cv2.polylines(canvas, [np.column_stack([xs, ys_sat]).reshape(-1, 1, 2)], False, (60, 160, 255), 1, cv2.LINE_AA)
++        for i in range(n):
++            if replans[i]:
++                cv2.circle(canvas, (int(xs[i]), y1_6 - 12), 2, (255, 200, 60), -1)
++            if rejects[i] or occlusions[i]:
++                cv2.line(canvas, (int(xs[i]), y0_6 + 26), (int(xs[i]), y1_6 - 8), (70, 70, 250), 1)
++
+     out_p = Path(output_png)
+     out_p.parent.mkdir(parents=True, exist_ok=True)
+     cv2.imwrite(str(out_p), canvas)
+diff --git a/tests/test_pipeline.py b/tests/test_pipeline.py
+index 4265b7b..286d34d 100644
+--- a/tests/test_pipeline.py
++++ b/tests/test_pipeline.py
+@@ -21,6 +21,13 @@ from imitation.benchmark import (
+     run_motion_reliability_benchmark,
+ )
+ from imitation.controller import JointPDController
++from imitation.dataset import (
++    DATASET_SCHEMA_VERSION,
++    DemonstrationDatasetManager,
++    DemonstrationQualityAssessor,
++    EpisodeValidator,
++    QualityThresholds,
++)
+ from imitation.filters import JointSafetyFilter, OneEuroFilter
+ from imitation.imitation_learning import (
+     BehavioralCloningPolicy,
+@@ -682,3 +689,262 @@ def test_motion_reliability_benchmark_suite_reproducibility_and_regression(tmp_p
+     assert "Weakest Scenarios" in md_text
+ 
+ 
++def test_demonstration_dataset_lifecycle_validation_quality_manifest_export_and_replay(tmp_path: Path) -> None:
++    """Comprehensive Phase-9 test covering all 11 required dataset & quality pipeline verification areas:
++    1. Recording lifecycle (start, pause, resume, stop, save, discard)
++    2. Schema v2.0 validation (all 36 required arrays, dimensions, joint ordering, coordinate conventions)
++    3. Timestamp consistency (monotonicity, duplicate timestamp detection, dropped frame intervals)
++    4. Missing signals detection
++    5. Invalid numerical values detection (NaN/Inf in joints, unmasked NaN in pose, out-of-range confidence)
++       and safe copy-only repair (`repair_episode_copy`) preserving original data untouched
++    6. Explainable quality assessment (`accepted`, `review_required`, `rejected`, configurable thresholds,
++       and guarantee that critical failures cannot be hidden by high sub-scores)
++    7. Multi-episode dataset organization & `manifest.json` generation (+ accidental overwrite protection)
++    8. Reproducible curated export (`export_accepted_dataset` -> `consolidated_dataset.npz` & `export_manifest.json`)
++    9. Offline episode replay & 6-panel visualization (`save_trajectory_comparison_plot`)
++    10. Version compatibility (`1.0`, `2.0` accepted; incompatible `"9.9"` rejected)
++    11. Deterministic checksum & export reproducibility
++    """
++    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=240, render_height=180)
++    retargeter = UnitreeG1Retargeter(sim.model)
++    joint_names = retargeter.joint_names
++    n_j = len(joint_names)
++    neutral_q = retargeter.neutral_controlled_q()
++    sim.close()
++
++    # ------------------------------------------------------------------
++    # 1. Recording Lifecycle: start -> append -> pause -> ignored append -> resume -> stop -> save / discard
++    # ------------------------------------------------------------------
++    rec = TrajectoryRecorder(joint_names=joint_names, task_label="pick_and_place")
++    rec.start(task_label="bimanual_wave", recording_conditions="unit_test_synthetic")
++    assert rec.status == "recording"
++
++    pose_template = np.zeros((33, 3), dtype=np.float32)
++    pose_template[:, 2] = -0.5
++
++    for i in range(8):
++        ok = rec.append(
++            timestamp=i / 30.0,
++            frame_index=i,
++            pose_3d=pose_template + i * 0.002,
++            pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
++            pose_conf=np.full(33, 0.92, dtype=np.float32),
++            pose_vis=np.full(33, 0.92, dtype=np.float32),
++            q_target=neutral_q,
++            q_filtered=neutral_q,
++            v_ref=np.zeros(n_j),
++            a_ref=np.zeros(n_j),
++            j_ref=np.zeros(n_j),
++            q_ctrl_cmd=neutral_q,
++            applied_torques_nm=np.zeros(n_j),
++            q_actual=neutral_q,
++            q_dot_actual=np.zeros(n_j),
++            ik_error_m=0.004,
++            occlusion_flag=False,
++        )
++        assert ok is True
++    assert len(rec.timestamps) == 8
++
++    # Pause recording -> append must return False and not grow buffer
++    rec.pause()
++    assert rec.status == "paused"
++    assert rec.paused_segments_count == 1
++    assert rec.append(timestamp=99.0, pose_3d=pose_template, q_target=neutral_q, q_actual=neutral_q, ik_error_m=0.0, occlusion_flag=False) is False
++    assert len(rec.timestamps) == 8
++
++    # Resume recording -> append succeeds
++    rec.resume()
++    assert rec.status == "recording"
++    for i in range(8, 16):
++        assert rec.append(
++            timestamp=i / 30.0,
++            frame_index=i,
++            pose_3d=pose_template + i * 0.002,
++            pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
++            pose_conf=np.full(33, 0.92, dtype=np.float32),
++            pose_vis=np.full(33, 0.92, dtype=np.float32),
++            q_target=neutral_q,
++            q_filtered=neutral_q,
++            q_actual=neutral_q,
++            ik_error_m=0.004,
++            occlusion_flag=False,
++        ) is True
++    assert len(rec.timestamps) == 16
++
++    rec.stop()
++    assert rec.status == "stopped"
++    assert rec.append(timestamp=100.0, pose_3d=pose_template, q_target=neutral_q, q_actual=neutral_q, ik_error_m=0.0, occlusion_flag=False) is False
++
++    ep_accepted_path = tmp_path / "ep_accepted.npz"
++    rec.episode_id = "ep_accepted_01"
++    rec.save(ep_accepted_path, allow_overwrite=False)
++    assert rec.status == "saved"
++    assert ep_accepted_path.exists()
++    assert ep_accepted_path.with_suffix(".meta.json").exists()
++
++    # Overwrite protection check
++    try:
++        rec.save(ep_accepted_path, allow_overwrite=False)
++        raise AssertionError("Expected FileExistsError when allow_overwrite=False")
++    except FileExistsError:
++        pass
++
++    # Discard lifecycle check
++    rec_discard = TrajectoryRecorder(joint_names=joint_names)
++    rec_discard.append(0.0, pose_template, neutral_q, neutral_q, 0.005, False)
++    rec_discard.discard()
++    assert rec_discard.status == "discarded"
++    assert len(rec_discard.timestamps) == 0
++    try:
++        rec_discard.save(tmp_path / "should_not_exist.npz")
++        raise AssertionError("Expected RuntimeError when saving a discarded recorder")
++    except RuntimeError:
++        pass
++
++    # ------------------------------------------------------------------
++    # 2, 3, 4, 5, 10. Schema Validation, Timestamps, Missing Signals, Invalid Numerics, Version Compatibility
++    # ------------------------------------------------------------------
++    validator = EpisodeValidator(expected_joint_names=joint_names)
++    val_good = validator.validate(ep_accepted_path)
++    assert val_good.is_valid is True
++    assert val_good.schema_version == DATASET_SCHEMA_VERSION
++    assert val_good.version_compatible is True
++    assert val_good.num_frames == 16
++    assert val_good.num_joints == n_j
++    assert len(val_good.errors) == 0
++
++    # Create a corrupted episode with: duplicate timestamp, non-finite q_actual, out-of-range confidence, and missing signal
++    corrupt_path = tmp_path / "ep_corrupt.npz"
++    d_corrupt = dict(np.load(ep_accepted_path, allow_pickle=False))
++    ts_bad = d_corrupt["timestamps"].copy()
++    ts_bad[5] = ts_bad[4]  # duplicate timestamp
++    ts_bad[6] = ts_bad[5] - 0.05  # non-monotonic backward jump
++    d_corrupt["timestamps"] = ts_bad
++    q_bad = d_corrupt["q_actual"].copy()
++    q_bad[3, 0] = np.nan  # non-finite joint measurement
++    d_corrupt["q_actual"] = q_bad
++    conf_bad = d_corrupt["pose_confidence"].copy()
++    conf_bad[2, 0] = 1.75  # invalid confidence > 1.0
++    d_corrupt["pose_confidence"] = conf_bad
++    d_corrupt.pop("v_ref")  # missing required v2.0 signal
++    np.savez_compressed(corrupt_path, **d_corrupt)
++
++    val_corrupt = validator.validate(corrupt_path)
++    assert val_corrupt.is_valid is False
++    assert "v_ref" in val_corrupt.missing_signals
++    assert val_corrupt.timestamps_monotonic is False
++    assert val_corrupt.duplicate_timestamp_count >= 1
++    assert val_corrupt.non_finite_joint_count == 1
++    assert val_corrupt.invalid_confidence_count == 1
++
++    # Test safe copy-only repair (original file must remain untouched!)
++    repair_src_path = tmp_path / "ep_repairable.npz"
++    d_rep_src = dict(np.load(ep_accepted_path, allow_pickle=False))
++    d_rep_src["timestamps"][4] = d_rep_src["timestamps"][3]  # duplicate timestamp
++    d_rep_src["pose_confidence"][1, 0] = 1.5  # out-of-range confidence
++    np.savez_compressed(repair_src_path, **d_rep_src)
++
++    repaired_path = tmp_path / "ep_repaired_copy.npz"
++    _, repair_notes = validator.repair_episode_copy(repair_src_path, repaired_path)
++    assert len(repair_notes) >= 2
++    # Original still fails validation (not silently altered!)
++    assert validator.validate(repair_src_path).is_valid is False
++    # Repaired copy passes validation
++    assert validator.validate(repaired_path).is_valid is True
++
++    # Test incompatible schema version handling ("9.9")
++    incompat_path = tmp_path / "ep_v99.npz"
++    d_v99 = dict(np.load(ep_accepted_path, allow_pickle=False))
++    d_v99["schema_version"] = np.array("9.9")
++    np.savez_compressed(incompat_path, **d_v99)
++    val_v99 = validator.validate(incompat_path)
++    assert val_v99.version_compatible is False
++    assert val_v99.is_valid is False
++
++    # ------------------------------------------------------------------
++    # 6. Demonstration Quality Assessment (`accepted`, `review_required`, `rejected`)
++    # ------------------------------------------------------------------
++    assessor = DemonstrationQualityAssessor()
++    q_good = assessor.assess(ep_accepted_path, validation_report=val_good)
++    assert q_good.classification == "accepted"
++    assert q_good.overall_score >= 80.0
++    assert len(q_good.critical_failures) == 0
++
++    # Create a "review_required" episode (moderate perception confidence = 0.52, valid schema)
++    ep_review_path = tmp_path / "ep_review.npz"
++    d_rev = dict(np.load(ep_accepted_path, allow_pickle=False))
++    d_rev["episode_id"] = np.array("ep_review_02")
++    d_rev["pose_confidence"] = np.full_like(d_rev["pose_confidence"], 0.52)
++    np.savez_compressed(ep_review_path, **d_rev)
++    q_rev = assessor.assess(ep_review_path)
++    assert q_rev.classification == "review_required"
++    assert len(q_rev.review_reasons) >= 1
++    assert len(q_rev.critical_failures) == 0
++
++    # Corrupted episode must be classified as "rejected" even if other sub-scores are high
++    q_rej = assessor.assess(corrupt_path, validation_report=val_corrupt)
++    assert q_rej.classification == "rejected"
++    assert len(q_rej.critical_failures) >= 1
++
++    # ------------------------------------------------------------------
++    # 7, 8, 11. Dataset Organization, Manifest, Curated Export & Reproducibility
++    # ------------------------------------------------------------------
++    ds_dir = tmp_path / "dataset_store"
++    mgr = DemonstrationDatasetManager(ds_dir, expected_joint_names=joint_names)
++    meta1 = mgr.register_episode(ep_accepted_path, episode_id="ep_accepted_01")
++    meta2 = mgr.register_episode(ep_review_path, episode_id="ep_review_02")
++    meta3 = mgr.register_episode(corrupt_path, episode_id="ep_corrupt_03")
++
++    assert meta1.quality["classification"] == "accepted"
++    assert meta2.quality["classification"] == "review_required"
++    assert meta3.quality["classification"] == "rejected"
++
++    # Prevent accidental overwrite in dataset manager
++    try:
++        mgr.register_episode(ep_accepted_path, episode_id="ep_accepted_01", allow_overwrite=False)
++        raise AssertionError("Expected FileExistsError on duplicate episode registration")
++    except FileExistsError:
++        pass
++
++    manifest = mgr.rebuild_manifest()
++    assert manifest["total_episodes"] == 3
++    assert manifest["accepted_episodes_count"] == 1
++    assert manifest["review_required_episodes_count"] == 1
++    assert manifest["rejected_episodes_count"] == 1
++    assert manifest["accepted_frames"] == 16
++
++    export_dir_1 = tmp_path / "export_run_1"
++    export_dir_2 = tmp_path / "export_run_2"
++    exp1 = mgr.export_accepted_dataset(export_dir_1)
++    exp2 = mgr.export_accepted_dataset(export_dir_2)
++    assert exp1["exported_episodes_count"] == 1
++    assert exp1["exported_frames_count"] == 16
++    assert (export_dir_1 / "consolidated_dataset.npz").exists()
++    assert (export_dir_1 / "export_manifest.json").exists()
++    # Deterministic export verification
++    d_c1 = np.load(export_dir_1 / "consolidated_dataset.npz")
++    d_c2 = np.load(export_dir_2 / "consolidated_dataset.npz")
++    assert np.array_equal(d_c1["q_actual"], d_c2["q_actual"])
++    assert np.array_equal(d_c1["episode_boundaries"], np.array([[0, 16]], dtype=np.int32))
++
++    # ------------------------------------------------------------------
++    # 9. Episode Replay & 6-Panel Audit Visualization Plot
++    # ------------------------------------------------------------------
++    plot_png = tmp_path / "audit_6panel.png"
++    save_trajectory_comparison_plot(ep_accepted_path, plot_png)
++    assert plot_png.exists() and plot_png.stat().st_size > 4000
++
++    replayed_npz = tmp_path / "replayed_out.npz"
++    rc = app_main([
++        "--replay-episode", str(ep_accepted_path),
++        "--headless",
++        "--save-trajectory", str(replayed_npz),
++    ])
++    assert rc == 0
++    assert replayed_npz.exists()
++    val_replayed = validator.validate(replayed_npz)
++    assert val_replayed.is_valid is True
++    assert val_replayed.num_frames == 16
++
++
++

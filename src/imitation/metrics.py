@@ -16,6 +16,7 @@ from imitation.dataset import (
     DATASET_SCHEMA_VERSION,
     DemonstrationQualityAssessor,
     EpisodeValidator,
+    validate_safe_episode_id,
 )
 
 
@@ -579,6 +580,7 @@ class TrajectoryRecorder:
         """Saves Schema v2.0 `.npz` file and optional `.meta.json` sidecar with validation & quality assessment."""
         if self.status == "discarded":
             raise RuntimeError("Cannot save a discarded TrajectoryRecorder episode.")
+        validate_safe_episode_id(self.episode_id)
         out = Path(path)
         if out.exists() and not allow_overwrite:
             raise FileExistsError(f"Episode file already exists: {out}")

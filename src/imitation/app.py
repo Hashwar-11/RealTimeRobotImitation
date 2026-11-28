@@ -229,6 +229,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Export accepted episodes from `--dataset-dir` into a curated export directory.",
     )
     parser.add_argument(
+        "--overwrite-export",
+        action="store_true",
+        help="Explicitly authorize replacing an existing `--export-dataset` directory.",
+    )
+    parser.add_argument(
         "--ego-pip",
         action="store_true",
         help="Show the binocular egocentric head-camera Picture-in-Picture overlay (or press 'e' live).",
@@ -289,7 +294,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.export_dataset is not None and args.video is None and args.replay_episode is None:
         ds_root = args.dataset_dir or (PROJECT_ROOT / "outputs" / "dataset")
         mgr = DemonstrationDatasetManager(ds_root)
-        exp_manifest = mgr.export_accepted_dataset(args.export_dataset)
+        exp_manifest = mgr.export_accepted_dataset(
+            args.export_dataset,
+            allow_overwrite=bool(args.overwrite_export),
+        )
         print(
             f"[Exported Curated Dataset] {args.export_dataset} | "
             f"accepted_episodes={exp_manifest['exported_episodes_count']} | "
@@ -606,7 +614,11 @@ def main(argv: list[str] | None = None) -> int:
                 recorder.append(
                     timestamp=timestamp,
                     frame_index=frame_idx,
-                    control_timestamp=t_ctrl - t_start,
+                    control_timestamp=(
+                        timestamp + (t_ctrl - t_ret)
+                        if replay_data is not None
+                        else t_ctrl - t_start
+                    ),
                     pose_3d=obs.pose_3d,
                     pose_2d=obs.pose_2d,
                     pose_conf=obs.pose_confidence if obs.pose_confidence is not None else obs.pose_visibility,
@@ -737,7 +749,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"quality={ep_meta.quality['classification'].upper()} ({ep_meta.quality['overall_score']:.1f}/100)"
             )
             if args.export_dataset is not None:
-                exp_man = ds_mgr.export_accepted_dataset(args.export_dataset)
+                exp_man = ds_mgr.export_accepted_dataset(
+                    args.export_dataset,
+                    allow_overwrite=bool(args.overwrite_export),
+                )
                 print(
                     f"[Exported Curated Dataset] {args.export_dataset} | "
                     f"accepted_episodes={exp_man['exported_episodes_count']} | "
