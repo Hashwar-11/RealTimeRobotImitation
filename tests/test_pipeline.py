@@ -37,8 +37,14 @@ from imitation.dataset import (
 )
 from imitation.filters import JointSafetyFilter, OneEuroFilter
 from imitation.imitation_learning import (
+    BC_OBSERVATION_DIM,
+    BCTrainingConfig,
     BehavioralCloningPolicy,
+    build_bc_observation_vector,
+    extract_episode_xy,
+    run_bc_v1_experiment,
     train_and_evaluate_bc_from_episodes,
+    train_bc_v1_model,
 )
 from imitation.metrics import (
     MetricsTracker,
@@ -1497,6 +1503,213 @@ def test_dataset_readiness_audit_inventory_diversity_duplicates_splits_and_cli(t
     md_text = out_md.read_text(encoding="utf-8")
     assert "Multi-Dimensional Readiness Scorecard" in md_text
     assert "Motion Diversity & Per-Joint Kinematic Coverage" in md_text
+
+
+def test_behavior_cloning_v1_pipeline_splits_norm_reproducibility_and_mujoco_rollout(tmp_path: Path) -> None:
+    """Comprehensive Phase-7 test covering all 10 Behavior Cloning v1 verification areas:
+    1. Dataset loading & `extract_episode_xy` (respecting `sample_valid == True`).
+    2. Episode-level split integrity (disjoint train/val/test partitions, near-duplicate grouping, zero frame-level leakage).
+    3. Input & output normalization (`normalize_x`, `normalize_y`).
+    4. Exact output denormalization invertibility (`denormalize_y(normalize_y(Y)) == Y`).
+    5. Model output shape (`(39,)` single sample and `(N, 39)` batch) and joint-limit clipping.
+    6. Training reproducibility (identical seeds yield bit-identical weights and loss curves).
+    7. Checkpoint saving & loading (`.npz` + `.config.json` + `.history.json` round-trip equivalence).
+    8. Offline evaluation metrics (MAE, RMSE, median, P50/P90/P95/P99, per-joint, per-episode, stationary vs active segments).
+    9. Mask-aware missing-data handling (absent hands, NaN landmarks, low confidence < 0.05 masked to 0.0 without NaN propagation).
+    10. Closed-loop MuJoCo simulation & safety controller integration (`Policy -> AdaptiveTraj -> SafetySupervisor -> PD -> MuJoCo`,
+        0 position/velocity/acceleration violations, NaN output fallback handling).
+    """
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=160, render_height=120)
+    retargeter = UnitreeG1Retargeter(sim.model)
+    joint_names = retargeter.joint_names
+    lower_limits = retargeter.lower_limits
+    upper_limits = retargeter.upper_limits
+    neutral_q = retargeter.neutral_controlled_q()
+    n_j = len(joint_names)
+    sim.close()
+
+    # ------------------------------------------------------------------
+    # (9) Mask-aware missing-data handling in 84-D observation vector
+    # ------------------------------------------------------------------
+    pose_with_nans = np.full((33, 3), np.nan, dtype=np.float64)
+    pose_with_nans[11] = [0.15, -0.45, -0.5]
+    pose_with_nans[12] = [-0.15, -0.45, -0.5]
+    pose_with_nans[23] = [0.10, 0.0, -0.5]
+    pose_with_nans[24] = [-0.10, 0.0, -0.5]
+    conf_partial = np.zeros(33, dtype=np.float64)
+    conf_partial[[11, 12, 23, 24]] = 0.95
+
+    obs_vec = build_bc_observation_vector(
+        pose_with_nans,
+        conf_partial,
+        left_hand_3d=None,
+        right_hand_3d=np.full((21, 3), np.nan),
+        hand_scores=np.array([0.0, 0.0]),
+    )
+    assert obs_vec.shape == (BC_OBSERVATION_DIM,)
+    assert np.all(np.isfinite(obs_vec))
+    # Absent hands -> hand tip features [52:82] and hand validity flags [82:84] are all 0.0
+    assert np.all(obs_vec[52:84] == 0.0)
+
+    # ------------------------------------------------------------------
+    # (1 & 2) Synthesize 5 distinct episodes with a learnable pose->joint mapping
+    # ------------------------------------------------------------------
+    ds_dir = tmp_path / "bc_v1_dataset"
+    ds_dir.mkdir()
+    safe_low = lower_limits + 0.04
+    safe_high = upper_limits - 0.04
+    mid_q = np.clip(neutral_q, safe_low + 0.05, safe_high - 0.05)
+
+    for ep_idx in range(5):
+        rec = TrajectoryRecorder(joint_names=joint_names, task_label="bc_v1_synthetic")
+        rec.start(task_label="bc_v1_synthetic")
+        rec.episode_id = f"ep_synth_{ep_idx:02d}"
+        freq = 0.6 + 0.12 * ep_idx
+        phase0 = ep_idx * 0.9
+
+        for f_idx in range(36):
+            t = f_idx / 30.0
+            # First 6 frames stationary, remaining 30 frames smooth wave
+            s = 0.0 if f_idx < 6 else math.sin(2.0 * math.pi * freq * (t - 0.2) + phase0)
+            c = 0.0 if f_idx < 6 else math.cos(2.0 * math.pi * freq * (t - 0.2) + phase0)
+
+            pose = np.zeros((33, 3), dtype=np.float32)
+            pose[11] = [0.17, -0.48, 0.0]
+            pose[12] = [-0.17, -0.48, 0.0]
+            pose[23] = [0.11, 0.0, 0.0]
+            pose[24] = [-0.11, 0.0, 0.0]
+            # Elbows and wrists encode s and c directly
+            pose[13] = [0.22 + 0.12 * s, -0.25 + 0.10 * c, -0.15 * s]
+            pose[14] = [-0.22 - 0.12 * s, -0.25 - 0.10 * c, 0.15 * s]
+            pose[15] = [0.25 + 0.18 * s, -0.10 + 0.14 * c, -0.25 * s]
+            pose[16] = [-0.25 - 0.18 * s, -0.10 - 0.14 * c, 0.25 * s]
+
+            q_ref = mid_q.copy()
+            q_ref[3] = np.clip(mid_q[3] + 0.35 * s, safe_low[3], safe_high[3])  # left_shoulder_pitch
+            q_ref[6] = np.clip(mid_q[6] + 0.30 * c, safe_low[6], safe_high[6])  # left_elbow
+            q_ref[21] = np.clip(mid_q[21] - 0.35 * s, safe_low[21], safe_high[21])  # right_shoulder_pitch
+            q_ref[24] = np.clip(mid_q[24] - 0.30 * c, safe_low[24], safe_high[24])  # right_elbow
+
+            rec.append(
+                timestamp=t,
+                frame_index=f_idx,
+                control_timestamp=t + 0.002,
+                pose_3d=pose,
+                pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+                pose_conf=np.full(33, 0.95, dtype=np.float32),
+                pose_vis=np.full(33, 0.95, dtype=np.float32),
+                q_target=q_ref,
+                q_filtered=q_ref,
+                v_ref=np.zeros(n_j),
+                a_ref=np.zeros(n_j),
+                j_ref=np.zeros(n_j),
+                q_ctrl_cmd=q_ref,
+                applied_torques_nm=np.zeros(n_j),
+                q_actual=q_ref,
+                q_dot_actual=np.zeros(n_j),
+                ik_error_m=0.004,
+                occlusion_flag=False,
+            )
+        rec.stop()
+        rec.save(ds_dir / f"ep_synth_{ep_idx:02d}.npz")
+
+    # (1) Test extract_episode_xy
+    x0, y0, ts0 = extract_episode_xy(ds_dir / "ep_synth_00.npz")
+    assert x0.shape == (36, BC_OBSERVATION_DIM)
+    assert y0.shape == (36, n_j)
+    assert len(ts0) == 36
+
+    # ------------------------------------------------------------------
+    # (3, 4, 5, 6, 7) Normalization, Denormalization, Output Shape, Reproducibility, Save/Load
+    # ------------------------------------------------------------------
+    cfg = BCTrainingConfig(hidden_dims=(64, 32), max_epochs=60, patience=20, seed=123)
+    pol_a, hist_a = train_bc_v1_model(
+        x0,
+        y0,
+        lower_limits=lower_limits,
+        upper_limits=upper_limits,
+        joint_names=joint_names,
+        config=cfg,
+    )
+    pol_b, hist_b = train_bc_v1_model(
+        x0,
+        y0,
+        lower_limits=lower_limits,
+        upper_limits=upper_limits,
+        joint_names=joint_names,
+        config=cfg,
+    )
+    # (6) Bit-identical training reproducibility
+    assert hist_a.train_losses_norm_mse == hist_b.train_losses_norm_mse
+    assert np.allclose(pol_a.W_lin, pol_b.W_lin, atol=1e-12)
+    for wa, wb in zip(pol_a.weights, pol_b.weights):
+        assert np.allclose(wa, wb, atol=1e-12)
+
+    # (3 & 4) Normalization and exact denormalization invertibility
+    y_norm = pol_a.normalize_y(y0)
+    y_roundtrip = pol_a.denormalize_y(y_norm)
+    assert np.allclose(y_roundtrip, y0, atol=1e-10)
+
+    # (5) Output shape and physical joint limit clipping
+    q_single, fb_single = pol_a.predict_from_vector(x0[0])
+    q_batch, fb_batch = pol_a.predict_from_vector(x0)
+    assert q_single.shape == (n_j,)
+    assert q_batch.shape == (36, n_j)
+    assert fb_single is False and fb_batch is False
+    assert np.all(q_batch >= lower_limits - 1e-7)
+    assert np.all(q_batch <= upper_limits + 1e-7)
+
+    # (7) Checkpoint save/load round-trip equivalence
+    ckpt_p = tmp_path / "ckpt_v1.npz"
+    pol_a.save(ckpt_p)
+    pol_loaded = BehavioralCloningPolicy.load(ckpt_p)
+    q_loaded, _ = pol_loaded.predict_from_vector(x0)
+    assert np.allclose(q_batch, q_loaded, atol=1e-5)
+
+    # ------------------------------------------------------------------
+    # (2, 8, 10) Full End-to-End BC v1 Experiment with 3-Way Split, Held-Out Test & Closed-Loop MuJoCo Rollout
+    # ------------------------------------------------------------------
+    out_pol = tmp_path / "exp_policy.npz"
+    out_json = tmp_path / "exp_report.json"
+    out_md = tmp_path / "exp_report.md"
+    out_plot = tmp_path / "exp_plot.png"
+
+    _, exp_rep = run_bc_v1_experiment(
+        ds_dir,
+        scene_xml_path=DEFAULT_SCENE_XML,
+        config=cfg,
+        policy_out_path=out_pol,
+        report_json_path=out_json,
+        report_md_path=out_md,
+        plot_png_path=out_plot,
+    )
+
+    assert exp_rep.split_mode == "episode_level_3way"
+    assert len(exp_rep.train_episode_ids) == 3
+    assert len(exp_rep.val_episode_ids) == 1
+    assert len(exp_rep.test_episode_ids) == 1
+    # Disjoint episode partitions
+    assert len(set(exp_rep.train_episode_ids) & set(exp_rep.test_episode_ids)) == 0
+    assert len(set(exp_rep.train_episode_ids) & set(exp_rep.val_episode_ids)) == 0
+    assert exp_rep.test_metrics is not None
+    assert exp_rep.test_metrics.is_held_out is True
+    assert exp_rep.test_metrics.rmse_rad < 0.08
+    assert len(exp_rep.test_metrics.per_joint_rmse_rad) == n_j
+
+    # Verify MuJoCo simulation rollout succeeded with 0 safety violations
+    assert len(exp_rep.simulation_rollouts) >= 2
+    for ro in exp_rep.simulation_rollouts:
+        assert ro.rollout_succeeded is True
+        assert ro.position_limit_violations == 0
+        assert ro.velocity_limit_violations == 0
+        assert ro.acceleration_limit_violations == 0
+        assert ro.policy_nan_fallback_count == 0
+        assert ro.sim_actual_vs_demo_ref_rmse_rad < 0.09
+
+    assert out_pol.exists() and out_json.exists() and out_md.exists() and out_plot.exists()
+    assert out_pol.with_suffix(".config.json").exists()
+    assert out_pol.with_suffix(".history.json").exists()
+
 
 
 

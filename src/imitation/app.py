@@ -21,7 +21,13 @@ from imitation.benchmark import format_benchmark_report_text, run_motion_reliabi
 from imitation.controller import JointPDController
 from imitation.dataset import DemonstrationDatasetManager, DemonstrationQualityAssessor, EpisodeValidator
 from imitation.filters import JointSafetyFilter
-from imitation.imitation_learning import BehavioralCloningPolicy, train_and_evaluate_bc_from_episodes
+from imitation.imitation_learning import (
+    BCTrainingConfig,
+    BehavioralCloningPolicy,
+    format_bc_experiment_report_markdown,
+    run_bc_v1_experiment,
+    train_and_evaluate_bc_from_episodes,
+)
 from imitation.metrics import MetricsTracker, TrajectoryRecorder, save_trajectory_comparison_plot
 from imitation.perception import HandObservation, PerceptionResult, PoseHandTracker
 from imitation.retargeting import UnitreeG1Retargeter
@@ -174,13 +180,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         nargs="+",
         default=None,
-        help="Train and evaluate a supervised Behavioral Cloning policy from one or more `.npz` episode files.",
+        help="Train and evaluate a Behavior Cloning v1 policy from dataset directory(s) or `.npz` episode file(s).",
     )
     parser.add_argument(
         "--bc-policy",
         type=Path,
         default=None,
-        help="Path to save/load a BehavioralCloningPolicy `.npz` model.",
+        help="Path to save/load a BehavioralCloningPolicy `.npz` checkpoint.",
+    )
+    parser.add_argument(
+        "--bc-report-json",
+        type=Path,
+        default=None,
+        help="Optional path to export Behavior Cloning v1 experiment report as JSON.",
+    )
+    parser.add_argument(
+        "--bc-report-md",
+        type=Path,
+        default=None,
+        help="Optional path to export Behavior Cloning v1 experiment report as Markdown.",
+    )
+    parser.add_argument(
+        "--bc-plot",
+        type=Path,
+        default=None,
+        help="Optional path to save the 4-panel Behavior Cloning v1 evaluation PNG dashboard.",
+    )
+    parser.add_argument(
+        "--bc-hidden-dims",
+        type=int,
+        nargs="+",
+        default=[128, 64],
+        help="Hidden layer sizes for Behavior Cloning v1 MLP (default: 128 64).",
+    )
+    parser.add_argument(
+        "--bc-epochs",
+        type=int,
+        default=120,
+        help="Maximum training epochs for Behavior Cloning v1 (default: 120).",
     )
     parser.add_argument(
         "--run-benchmark",
@@ -373,20 +410,31 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.train_bc:
-        out_bc = args.bc_policy or (PROJECT_ROOT / "outputs" / "bc_policy.npz")
-        bc_pol, bc_report = train_and_evaluate_bc_from_episodes(
+        out_bc = args.bc_policy or (PROJECT_ROOT / "outputs" / "bc_v1_policy.npz")
+        out_bc_json = args.bc_report_json or (PROJECT_ROOT / "outputs" / "bc_v1_experiment_report.json")
+        out_bc_md = args.bc_report_md or (PROJECT_ROOT / "outputs" / "bc_v1_experiment_report.md")
+        out_bc_plot = args.bc_plot or (PROJECT_ROOT / "outputs" / "bc_v1_evaluation_dashboard.png")
+        bc_cfg = BCTrainingConfig(
+            hidden_dims=tuple(int(h) for h in args.bc_hidden_dims),
+            max_epochs=int(args.bc_epochs),
+            seed=42,
+        )
+        bc_pol, bc_exp = run_bc_v1_experiment(
             args.train_bc,
-            lower_limits=retargeter.lower_limits,
-            upper_limits=retargeter.upper_limits,
+            scene_xml_path=args.scene_xml,
+            config=bc_cfg,
+            policy_out_path=out_bc,
+            report_json_path=out_bc_json,
+            report_md_path=out_bc_md,
+            plot_png_path=out_bc_plot,
         )
-        saved_bc = bc_pol.save(out_bc)
-        print(
-            f"[Behavioral Cloning Policy Trained] {saved_bc} | "
-            f"valid_samples={int(bc_report['valid_samples'])} | "
-            f"linear_rmse={bc_report['linear_bc_rmse_rad']:.4f} rad | "
-            f"mlp_rmse={bc_report['mlp_bc_rmse_rad']:.4f} rad | "
-            f"det_ik_vs_filtered_rmse={bc_report['deterministic_ik_vs_filtered_rmse_rad']:.4f} rad"
-        )
+        print(format_bc_experiment_report_markdown(bc_exp))
+        print(f"[Saved BC v1 Checkpoint]    {out_bc}")
+        print(f"[Saved BC v1 Config JSON]   {out_bc.with_suffix('.config.json')}")
+        print(f"[Saved BC v1 History JSON]  {out_bc.with_suffix('.history.json')}")
+        print(f"[Saved BC v1 Report JSON]   {out_bc_json}")
+        print(f"[Saved BC v1 Report MD]     {out_bc_md}")
+        print(f"[Saved BC v1 Eval Plot PNG] {out_bc_plot}")
         if args.video is None and args.replay_episode is None:
             sim.close()
             return 0
