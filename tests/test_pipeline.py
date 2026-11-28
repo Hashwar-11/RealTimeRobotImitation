@@ -13,6 +13,13 @@ from imitation.app import (
     DEFAULT_SCENE_XML,
     main as app_main,
 )
+from imitation.benchmark import (
+    ScenarioStepInput,
+    build_benchmark_scenarios,
+    execute_single_scenario,
+    format_benchmark_report_text,
+    run_motion_reliability_benchmark,
+)
 from imitation.controller import JointPDController
 from imitation.filters import JointSafetyFilter, OneEuroFilter
 from imitation.imitation_learning import (
@@ -587,4 +594,91 @@ def test_adaptive_trajectory_generator_9_scenarios_and_safety_supervisor() -> No
         errs_old.append(float(np.sqrt(np.mean((clean_target - q_old) ** 2))))
 
     assert float(np.mean(errs_new)) < float(np.mean(errs_old))
+
+
+def test_motion_reliability_benchmark_suite_reproducibility_and_regression(tmp_path: Path) -> None:
+    """Comprehensive Phase-5 regression test covering:
+    1. All 15 benchmark scenarios execute without a webcam and pass on current controller.
+    2. Trajectory continuity, tracking behavior, safety constraint enforcement (0 violations).
+    3. Invalid numerical inputs (NaN, +Inf, -Inf, divergent IK) are 100% caught with 0 unhandled incidents.
+    4. Recovery behavior after disturbances & timing irregularities (long 120ms & irregular 8-110ms intervals).
+    5. Exact deterministic reproducibility across runs with the same seed (excluding wall-clock step latency).
+    6. Metrics correctness & explicit scenario failure detection when strict criteria are violated.
+    7. JSON, CSV, and Markdown export integrity.
+    """
+    json_p = tmp_path / "bench.json"
+    csv_p = tmp_path / "bench.csv"
+    md_p = tmp_path / "bench.md"
+
+    rep1 = run_motion_reliability_benchmark(
+        DEFAULT_SCENE_XML,
+        seed=42,
+        output_json=json_p,
+        output_csv=csv_p,
+        output_md=md_p,
+    )
+    rep2 = run_motion_reliability_benchmark(DEFAULT_SCENE_XML, seed=42)
+
+    assert rep1.total_scenarios == 15
+    assert rep1.passed_scenarios_current == 15
+    assert rep1.failed_scenarios_current == 0
+    assert json_p.exists() and csv_p.exists() and md_p.exists()
+
+    # Verify zero unhandled numerical incidents and zero kinematic constraint violations across all 15 scenarios
+    ac = rep1.aggregate_current
+    assert ac["total_unhandled_numerical_incidents"] == 0.0
+    assert ac["total_caught_numerical_faults"] >= 3.0
+    assert ac["total_position_violations"] == 0.0
+    assert ac["total_velocity_violations"] == 0.0
+    assert ac["total_acceleration_violations"] == 0.0
+    assert ac["total_jerk_violations"] == 0.0
+    assert ac["mean_false_rejection_rate_pct"] < 1.0
+
+    # Verify current adaptive+feedforward controller outperforms baseline on aggregate Target->Sim RMS
+    ab = rep1.aggregate_baseline
+    assert ac["mean_target_vs_sim_rms_rad"] < ab["mean_target_vs_sim_rms_rad"]
+    assert ac["mean_vel_rms_rad_s"] < ab["mean_vel_rms_rad_s"]
+
+    # Verify exact deterministic reproducibility of all simulated trajectories and error metrics across rep1 and rep2
+    for r1, r2 in zip(rep1.current_results, rep2.current_results):
+        assert r1.scenario_name == r2.scenario_name
+        assert r1.passed == r2.passed
+        assert abs(r1.target_vs_sim_rms_error_rad - r2.target_vs_sim_rms_error_rad) < 1e-12
+        assert abs(r1.ref_vs_sim_rms_error_rad - r2.ref_vs_sim_rms_error_rad) < 1e-12
+        assert abs(r1.vel_ref_vs_sim_rms_error_rad_s - r2.vel_ref_vs_sim_rms_error_rad_s) < 1e-12
+        assert r1.target_rejection_count == r2.target_rejection_count
+        assert r1.replan_count == r2.replan_count
+
+    # Verify explicit scenario failure detection when an impossible threshold is supplied
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=160, render_height=120)
+    try:
+        retargeter = UnitreeG1Retargeter(sim.model)
+        scenarios = build_benchmark_scenarios(
+            retargeter.joint_names,
+            retargeter.lower_limits,
+            retargeter.upper_limits,
+            retargeter.neutral_controlled_q(),
+            seed=42,
+        )
+        sc_id, sc_name, sc_steps, _ = scenarios[2]  # fast_feasible_motion
+        fail_res = execute_single_scenario(
+            sc_id,
+            sc_name,
+            sc_steps,
+            {"max_target_rms_rad": 1e-7},  # deliberately impossible criterion
+            sim=sim,
+            retargeter=retargeter,
+            controller_mode="adaptive_current",
+        )
+        assert fail_res.passed is False
+        assert len(fail_res.failure_reasons) >= 1
+        assert "target_vs_sim_rms" in fail_res.failure_reasons[0]
+    finally:
+        sim.close()
+
+    md_text = format_benchmark_report_text(rep1)
+    assert "stationary_target_tracking" in md_text
+    assert "invalid_numerical_inputs" in md_text
+    assert "Weakest Scenarios" in md_text
+
 

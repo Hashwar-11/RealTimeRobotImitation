@@ -16,6 +16,7 @@ import time
 import cv2
 import numpy as np
 
+from imitation.benchmark import format_benchmark_report_text, run_motion_reliability_benchmark
 from imitation.controller import JointPDController
 from imitation.filters import JointSafetyFilter
 from imitation.imitation_learning import BehavioralCloningPolicy, train_and_evaluate_bc_from_episodes
@@ -180,6 +181,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to save/load a BehavioralCloningPolicy `.npz` model.",
     )
     parser.add_argument(
+        "--run-benchmark",
+        action="store_true",
+        help="Run the 15-scenario automated motion reliability benchmark suite (no webcam required).",
+    )
+    parser.add_argument(
+        "--benchmark-json",
+        type=Path,
+        default=None,
+        help="Optional path to export benchmark results as JSON.",
+    )
+    parser.add_argument(
+        "--benchmark-csv",
+        type=Path,
+        default=None,
+        help="Optional path to export benchmark results as CSV.",
+    )
+    parser.add_argument(
+        "--benchmark-report",
+        type=Path,
+        default=None,
+        help="Optional path to export readable Markdown benchmark report.",
+    )
+    parser.add_argument(
         "--ego-pip",
         action="store_true",
         help="Show the binocular egocentric head-camera Picture-in-Picture overlay (or press 'e' live).",
@@ -201,6 +225,23 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["MUJOCO_GL"] = args.gl
     elif "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "egl"
+
+    if args.run_benchmark:
+        out_json = args.benchmark_json or (PROJECT_ROOT / "outputs" / "motion_reliability_benchmark.json")
+        out_csv = args.benchmark_csv or (PROJECT_ROOT / "outputs" / "motion_reliability_benchmark.csv")
+        out_md = args.benchmark_report or (PROJECT_ROOT / "outputs" / "motion_reliability_benchmark.md")
+        rep = run_motion_reliability_benchmark(
+            args.scene_xml,
+            seed=42,
+            output_json=out_json,
+            output_csv=out_csv,
+            output_md=out_md,
+        )
+        print(format_benchmark_report_text(rep))
+        print(f"[Saved Benchmark JSON]     {out_json}")
+        print(f"[Saved Benchmark CSV]      {out_csv}")
+        print(f"[Saved Benchmark Markdown] {out_md}")
+        return 0
 
     sim = UnitreeG1Simulator(
         args.scene_xml,

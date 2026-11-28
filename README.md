@@ -139,6 +139,15 @@ uv run humanoid-imitate \
   --bc-policy outputs/bc_policy.npz
 ```
 
+### 6. Run the 15-Scenario Automated Motion Reliability Benchmark (No Webcam Required)
+```bash
+uv run humanoid-imitate \
+  --run-benchmark \
+  --benchmark-json outputs/motion_reliability_benchmark.json \
+  --benchmark-csv outputs/motion_reliability_benchmark.csv \
+  --benchmark-report outputs/motion_reliability_benchmark.md
+```
+
 ### Interactive Keyboard Controls
 | Key | Action |
 |---|---|
