@@ -279,6 +279,64 @@ class UnitreeG1Simulator:
             self_collision_count=self_col,
         )
 
+    def reset(
+        self,
+        *,
+        initial_qpos_indices: np.ndarray | None = None,
+        initial_q_values: np.ndarray | None = None,
+    ) -> None:
+        """Deterministically resets all MuJoCo simulation state, actuators, time, and grip telemetry."""
+        mujoco.mj_resetData(self.model, self.data)
+        if self.model.nkey > 0:
+            mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
+
+        self.data.qpos[:] = self._base_qpos
+        self.data.qvel[:] = 0.0
+        self.data.qacc[:] = 0.0
+        if self.model.nu > 0:
+            self.data.ctrl[:] = 0.0
+        if self.model.na > 0:
+            self.data.act[:] = 0.0
+        self.data.time = 0.0
+
+        if initial_qpos_indices is not None and initial_q_values is not None:
+            qpos_idx = np.asarray(initial_qpos_indices, dtype=np.int32)
+            q_vals = np.asarray(initial_q_values, dtype=np.float64)
+            self.data.qpos[qpos_idx] = q_vals
+            for idx, c_val in zip(qpos_idx, q_vals):
+                act_idx = int(idx) - 7
+                if 0 <= act_idx < self.model.nu:
+                    self.data.ctrl[act_idx] = float(c_val)
+
+        self._prev_l_grip = 0.0
+        self._prev_r_grip = 0.0
+        self._l_stable_frames = 0
+        self._r_stable_frames = 0
+        self.last_force_telemetry = HandForceTelemetry(
+            left_grip_ratio=0.0,
+            right_grip_ratio=0.0,
+            left_finger_forces_n=np.zeros(5, dtype=np.float64),
+            right_finger_forces_n=np.zeros(5, dtype=np.float64),
+            left_total_force_n=0.0,
+            right_total_force_n=0.0,
+        )
+        mujoco.mj_forward(self.model, self.data)
+
+    def get_state_snapshot(self) -> dict[str, object]:
+        """Returns a deep-copied snapshot of deterministic MuJoCo and telemetry state for isolation checks."""
+        return {
+            "time": float(self.data.time),
+            "qpos": self.data.qpos.copy(),
+            "qvel": self.data.qvel.copy(),
+            "qacc": self.data.qacc.copy(),
+            "ctrl": self.data.ctrl.copy() if self.model.nu > 0 else np.zeros(0, dtype=np.float64),
+            "act": self.data.act.copy() if self.model.na > 0 else np.zeros(0, dtype=np.float64),
+            "prev_l_grip": float(self._prev_l_grip),
+            "prev_r_grip": float(self._prev_r_grip),
+            "l_stable_frames": int(self._l_stable_frames),
+            "r_stable_frames": int(self._r_stable_frames),
+        }
+
     def get_controlled_qpos(self, qpos_indices: np.ndarray) -> np.ndarray:
         """Returns the actual robot joint positions currently in MuJoCo `data.qpos`."""
         return self.data.qpos[qpos_indices].copy()

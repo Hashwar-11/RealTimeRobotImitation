@@ -424,7 +424,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--hand-jitter-plot",
         type=Path,
         default=None,
-        help="Optional path to save the 4-panel Hand Jitter Stabilization PNG dashboard.",
+        help="Optional path to save the Hand Jitter Stabilization PNG dashboard.",
+    )
+    parser.add_argument(
+        "--hand-jitter-seeds",
+        type=str,
+        default=None,
+        help="Optional comma-separated deterministic random seeds for the hand jitter benchmark (default: 42,101,202,303,404).",
     )
     parser.add_argument(
         "--ego-pip",
@@ -647,10 +653,15 @@ def main(argv: list[str] | None = None) -> int:
         out_hj_md = args.hand_jitter_md or (PROJECT_ROOT / "outputs" / "hand_jitter_diagnosis_report.md")
         out_hj_plot = args.hand_jitter_plot or (PROJECT_ROOT / "outputs" / "hand_jitter_diagnosis_dashboard.png")
         bcv2_ckpt = args.bc_v2_policy or (PROJECT_ROOT / "outputs" / "bc_v2_temporal_policy.npz")
+        hj_seeds = (
+            [int(tok.strip()) for tok in args.hand_jitter_seeds.split(",") if tok.strip()]
+            if args.hand_jitter_seeds
+            else None
+        )
         hj_rep = run_hand_jitter_diagnostic_and_stabilization_benchmark(
             args.scene_xml,
             bc_v2_checkpoint_path=bcv2_ckpt if bcv2_ckpt.exists() else None,
-            seed=42,
+            seeds=hj_seeds,
             output_json=out_hj_json,
             output_md=out_hj_md,
             output_plot_png=out_hj_plot,

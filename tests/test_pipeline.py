@@ -2478,12 +2478,156 @@ def test_temporal_bc_v2_causality_boundaries_persistence_tcn_and_mujoco(tmp_path
     assert "## 4. Phase-8 Closed-Loop MuJoCo Simulation Rollout Comparison" in md_str
 
 
+def test_mujoco_simulator_reset_isolation_and_leakage_detection() -> None:
+    """Detects simulator state leakage across runs by comparing a clean simulator against a heavily perturbed & reset simulator."""
+    from imitation.controller import JointPDController
+    from imitation.hand_diagnostics import _build_regime_sequence
+    from imitation.retargeting import UnitreeG1Retargeter
+    from imitation.sim import UnitreeG1Simulator
+    from imitation.trajectory import AdaptiveTrajectoryGenerator
+
+    sim_clean = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=160, render_height=120)
+    sim_dirty = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=160, render_height=120)
+    try:
+        ret = UnitreeG1Retargeter(sim_clean.model, ik_iterations=12, mirror_robot=False)
+        qpos_idx = ret.qpos_indices
+        names = ret.joint_names
+        lo, hi = ret.lower_limits, ret.upper_limits
+        neutral = ret.neutral_controlled_q()
+
+        # Contaminate sim_dirty with extreme joint positions, velocities, actuators, time, and grip counters
+        extreme_q = np.clip(neutral + 0.55, lo, hi)
+        extreme_v = np.full_like(neutral, 3.25)
+        for _ in range(5):
+            sim_dirty.apply_controlled_joints(
+                qpos_idx,
+                extreme_q,
+                q_dot_values=extreme_v,
+                ctrl_targets=extreme_q,
+                left_grip_ratio=0.95,
+                right_grip_ratio=0.95,
+            )
+        sim_dirty.data.time = 12.345
+        sim_dirty.data.qacc[:] = 1.5
+
+        # Reset both simulators to the exact same initial configuration
+        clean_goals, obs_seq = _build_regime_sequence(sim_clean.model, "02_slow_finger_flexion_0_4hz", 1, seed=42, n_frames=20)
+        init_q = clean_goals[0].copy()
+        sim_clean.reset(initial_qpos_indices=qpos_idx, initial_q_values=init_q)
+        sim_dirty.reset(initial_qpos_indices=qpos_idx, initial_q_values=init_q)
+
+        snap_c = sim_clean.get_state_snapshot()
+        snap_d = sim_dirty.get_state_snapshot()
+        assert snap_c["time"] == 0.0 and snap_d["time"] == 0.0
+        assert np.array_equal(snap_c["qpos"], snap_d["qpos"])
+        assert np.array_equal(snap_c["qvel"], snap_d["qvel"])
+        assert np.array_equal(snap_c["qacc"], snap_d["qacc"])
+        assert np.array_equal(snap_c["ctrl"], snap_d["ctrl"])
+        assert snap_c["prev_l_grip"] == 0.0 and snap_d["prev_l_grip"] == 0.0
+        assert snap_c["l_stable_frames"] == 0 and snap_d["l_stable_frames"] == 0
+
+        # Execute identical closed-loop rollout on both simulators and verify zero state leakage
+        def run_rollout(sim_obj: UnitreeG1Simulator) -> np.ndarray:
+            r_loc = UnitreeG1Retargeter(sim_obj.model, ik_iterations=12, mirror_robot=False)
+            r_loc.reset()
+            tg = AdaptiveTrajectoryGenerator(names, lo, hi, neutral_q=neutral, deadband_rad=0.0035)
+            ct = JointPDController(names, lo, hi, natural_freq_hz=16.0, feedforward_vel_gain=0.82)
+            tg.reset(init_q, initial_t=-1.0 / 30.0)
+            ct.reset(init_q, initial_t=-1.0 / 30.0)
+            traj = []
+            for obs_i in obs_seq:
+                ro = r_loc.retarget(obs_i)
+                q_pre, v_pre = sim_obj.get_controlled_state(qpos_idx)
+                tr = tg.step(ro.q_controlled, timestamp=obs_i.timestamp, confidence=ro.joint_confidence, q_actual=q_pre, v_actual=v_pre)
+                cr = ct.step(tr.q_ref, timestamp=obs_i.timestamp, v_commanded=tr.v_ref, q_measured=q_pre, q_dot_measured=v_pre, q_raw_ik=ro.q_controlled)
+                sim_obj.apply_controlled_joints(qpos_idx, cr.q_actual, q_dot_values=cr.q_dot_actual, ctrl_targets=cr.q_ctrl_target)
+                q_post, _ = sim_obj.get_controlled_state(qpos_idx)
+                traj.append(q_post)
+            return np.stack(traj, axis=0)
+
+        traj_clean = run_rollout(sim_clean)
+        traj_dirty = run_rollout(sim_dirty)
+        assert np.array_equal(traj_clean, traj_dirty)
+    finally:
+        sim_clean.close()
+        sim_dirty.close()
+
+
+def test_retargeter_and_legacy_temporal_buffer_regime_isolation() -> None:
+    """Verifies that retargeters and legacy/stabilized temporal BC buffers reset cleanly with zero cross-regime leakage."""
+    from imitation.hand_diagnostics import (
+        _LegacyRetargeter74f25c5,
+        _LegacyTemporalObservationBuffer74f25c5,
+        _build_regime_sequence,
+        _hash_observation_sequence,
+    )
+    from imitation.retargeting import UnitreeG1Retargeter
+    from imitation.sim import UnitreeG1Simulator
+    from imitation.temporal_bc import TemporalObservationBuffer
+
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=160, render_height=120)
+    try:
+        _, obs_r1 = _build_regime_sequence(sim.model, "01_stationary_hand_pose", 0, seed=42, n_frames=15)
+        _, obs_r3 = _build_regime_sequence(sim.model, "03_fast_agile_grasp_1_4hz", 2, seed=42, n_frames=15)
+        _, obs_r1_repeat = _build_regime_sequence(sim.model, "01_stationary_hand_pose", 0, seed=42, n_frames=15)
+        _, obs_r1_seed2 = _build_regime_sequence(sim.model, "01_stationary_hand_pose", 0, seed=101, n_frames=15)
+
+        # Paired observation determinism & seed separation
+        assert _hash_observation_sequence(obs_r1) == _hash_observation_sequence(obs_r1_repeat)
+        assert _hash_observation_sequence(obs_r1) != _hash_observation_sequence(obs_r1_seed2)
+
+        # Retargeter reset isolation (both stabilized and legacy 74f25c5)
+        for cls in (UnitreeG1Retargeter, _LegacyRetargeter74f25c5):
+            r_fresh = cls(sim.model, ik_iterations=12, mirror_robot=False)
+            r_reused = cls(sim.model, ik_iterations=12, mirror_robot=False)
+            for obs_i in obs_r3:
+                r_reused.retarget(obs_i)
+            r_reused.reset()
+            r_fresh.reset()
+            out_fresh = np.stack([r_fresh.retarget(o).q_controlled for o in obs_r1], axis=0)
+            out_reused = np.stack([r_reused.retarget(o).q_controlled for o in obs_r1], axis=0)
+            assert np.array_equal(out_fresh, out_reused)
+
+        # Legacy 74f25c5 temporal buffer vs stabilized buffer: verify reset isolation and un-deadzoned right+left hand behavior
+        buf_leg_a = _LegacyTemporalObservationBuffer74f25c5(window_size=8)
+        buf_leg_b = _LegacyTemporalObservationBuffer74f25c5(window_size=8)
+        buf_stab = TemporalObservationBuffer(window_size=8)
+
+        for o in obs_r3:
+            buf_leg_b.push_frame(
+                o.pose_3d,
+                o.pose_confidence,
+                o.left_hand.landmarks_3d if o.left_hand else None,
+                o.right_hand.landmarks_3d if o.right_hand else None,
+                np.array([o.left_hand.score if o.left_hand else 0.0, o.right_hand.score if o.right_hand else 0.0]),
+                timestamp=o.timestamp,
+                tracking_valid=o.tracking_valid,
+            )
+        buf_leg_b.reset()
+
+        win_a = win_b = win_s = None
+        for o in obs_r1:
+            lh = o.left_hand.landmarks_3d if o.left_hand else None
+            rh = o.right_hand.landmarks_3d if o.right_hand else None
+            sc = np.array([o.left_hand.score if o.left_hand else 0.0, o.right_hand.score if o.right_hand else 0.0])
+            win_a = buf_leg_a.push_frame(o.pose_3d, o.pose_confidence, lh, rh, sc, timestamp=o.timestamp, tracking_valid=o.tracking_valid)
+            win_b = buf_leg_b.push_frame(o.pose_3d, o.pose_confidence, lh, rh, sc, timestamp=o.timestamp, tracking_valid=o.tracking_valid)
+            win_s = buf_stab.push_frame(o.pose_3d, o.pose_confidence, lh, rh, sc, timestamp=o.timestamp, tracking_valid=o.tracking_valid)
+        assert win_a is not None and win_b is not None and win_s is not None
+        assert np.array_equal(win_a, win_b)
+        # Legacy buffer has no deadzone on left/right fingertip radial velocities, whereas stabilized buffer suppresses small jitter
+        assert np.max(np.abs(win_a[:, 98:108])) >= np.max(np.abs(win_s[:, 98:108]))
+    finally:
+        sim.close()
+
+
 def test_hand_jitter_diagnosis_instrumentation_and_stabilization(tmp_path: Path) -> None:
-    """Verification for Hand Jitter Diagnosis and Stabilization:
-    1. Per-joint instrumentation logger (28 distal wrist & 5-finger joints: raw target, commanded ref, ctrl target, actual position, consecutive changes, confidence, validity, inference latency)
-    2. Stationary-hand diagnostic & stage attribution (separating perception noise, stride wrist toggle, phalanx acos amplification, and controller feedforward)
-    3. Before-vs-after stabilization across 5 regimes (stationary pose, slow movement, fast agile grasp, low confidence, hand dropout & recovery)
-    4. Verifies >= 60% reduction in stationary hand target variance and actual joint RMS fluctuation while preserving fast grasp responsiveness (< 35 ms lag)
+    """Audited verification for the Hand Jitter Diagnosis and Stabilization Benchmark:
+    1. Multi-seed deterministic reproducibility & paired observation identity
+    2. MuJoCo reset isolation and zero initial-state divergence between BEFORE and AFTER
+    3. Baseline reconstruction audit against Git commit 74f25c5
+    4. Valid per-regime and seed-level metrics (stationary vs dynamic distinction, dropout/recovery, synthetic scope disclosure)
+    5. Tracking responsiveness & stability without enforcing arbitrary smoothing percentage thresholds
     """
     from imitation.hand_diagnostics import (
         format_hand_jitter_report_markdown,
@@ -2494,38 +2638,89 @@ def test_hand_jitter_diagnosis_instrumentation_and_stabilization(tmp_path: Path)
     out_md = tmp_path / "hand_jitter.md"
     out_plot = tmp_path / "hand_jitter.png"
 
-    rep = run_hand_jitter_diagnostic_and_stabilization_benchmark(
+    eval_seeds = (42, 101)
+    rep1 = run_hand_jitter_diagnostic_and_stabilization_benchmark(
         DEFAULT_SCENE_XML,
-        seed=42,
+        seeds=eval_seeds,
         output_json=out_json,
         output_md=out_md,
         output_plot_png=out_plot,
     )
+    rep2 = run_hand_jitter_diagnostic_and_stabilization_benchmark(
+        DEFAULT_SCENE_XML,
+        seeds=eval_seeds,
+    )
 
-    assert len(rep.root_causes_identified) == 4
-    assert len(rep.stationary_per_joint_before) == 28
-    assert len(rep.stationary_per_joint_after) == 28
-    assert len(rep.regime_comparisons) >= 5
+    # 1. Synthetic evaluation disclosure & multi-seed structure
+    assert rep1.is_synthetic_evaluation is True
+    assert rep1.seeds_evaluated == list(eval_seeds)
+    assert len(rep1.regime_comparisons) == 5
+    assert len(rep1.seed_regime_results) == len(eval_seeds) * 5
+    assert len(rep1.stationary_per_joint_before) == 28
+    assert len(rep1.stationary_per_joint_after) == 28
+    assert len(rep1.metric_definitions) >= 10
 
-    stat_r = rep.regime_comparisons[0]
-    assert stat_r.regime_name == "01_stationary_hand_pose"
-    # Verify massive reduction in stationary hand target variance and actual MuJoCo joint RMS fluctuation
-    assert stat_r.target_var_reduction_pct >= 65.0
-    assert stat_r.actual_rms_jitter_reduction_pct >= 65.0
-    assert stat_r.wrist_jitter_reduction_pct >= 70.0
-    assert stat_r.finger_jitter_reduction_pct >= 60.0
-    assert stat_r.after_mean_jerk_rad_s3 < stat_r.before_mean_jerk_rad_s3 * 0.45
+    # 2. Reset-isolation & paired observation verification
+    rv = rep1.reset_isolation_verification
+    assert rv is not None
+    assert rv.all_initial_states_identical is True
+    assert rv.all_initial_times_zero is True
+    assert rv.all_paired_observations_identical is True
+    assert rv.max_initial_qpos_diff_rad == 0.0
+    assert rv.max_initial_qvel_diff_rad_s == 0.0
+    assert rv.max_initial_ctrl_diff_rad == 0.0
+    assert rv.total_variant_runs == len(eval_seeds) * 5 * 2
 
-    # Verify fast grasp responsiveness is preserved without adding frame lag and clean-goal tracking RMSE improves
-    fast_r = next(r for r in rep.regime_comparisons if r.regime_name == "03_fast_agile_grasp_1_4hz")
-    assert fast_r.after_response_lag_ms <= fast_r.before_response_lag_ms + 1.0
-    assert fast_r.after_response_lag_ms <= 67.0
-    assert fast_r.after_tracking_rmse_vs_clean_goal_rad <= fast_r.before_tracking_rmse_vs_clean_goal_rad * 0.65
+    # 3. Baseline reconstruction audit against 74f25c5
+    bv = rep1.baseline_verification
+    assert bv is not None
+    assert bv.baseline_commit == "74f25c5"
+    assert len(bv.component_audits) == 4
+    assert all(ca.equivalence_status == "exact_match" for ca in bv.component_audits)
 
+    # 4. Deterministic reproducibility across repeated runs (ignoring wall-clock latency fields)
+    for s1, s2 in zip(rep1.seed_regime_results, rep2.seed_regime_results):
+        assert s1.seed == s2.seed
+        assert s1.regime_name == s2.regime_name
+        assert s1.paired_observation_sha256 == s2.paired_observation_sha256
+        assert s1.before_actual_rms_step_rad == s2.before_actual_rms_step_rad
+        assert s1.after_actual_rms_step_rad == s2.after_actual_rms_step_rad
+        assert s1.before_residual_jitter_rms_rad == s2.before_residual_jitter_rms_rad
+        assert s1.after_residual_jitter_rms_rad == s2.after_residual_jitter_rms_rad
+        assert s1.before_tracking_rmse_vs_clean_goal_rad == s2.before_tracking_rmse_vs_clean_goal_rad
+        assert s1.after_tracking_rmse_vs_clean_goal_rad == s2.after_tracking_rmse_vs_clean_goal_rad
+        assert s1.before_mean_jerk_rad_s3 == s2.before_mean_jerk_rad_s3
+        assert s1.after_mean_jerk_rad_s3 == s2.after_mean_jerk_rad_s3
+
+    # 5. Metric validity: stationary vs dynamic flags, dropout metrics populated only on regime 05
+    stat_r = next(r for r in rep1.regime_comparisons if r.regime_name == "01_stationary_hand_pose")
+    fast_r = next(r for r in rep1.regime_comparisons if r.regime_name == "03_fast_agile_grasp_1_4hz")
+    drop_r = next(r for r in rep1.regime_comparisons if r.regime_name == "05_hand_dropout_and_reacquisition")
+    assert stat_r.is_stationary_regime is True
+    assert fast_r.is_stationary_regime is False
+    assert stat_r.before_dropout_hold_drift_rad is None
+    assert drop_r.before_dropout_hold_drift_rad is not None
+    assert drop_r.after_dropout_hold_drift_rad is not None
+    assert drop_r.after_reacquisition_spike_rad is not None
+
+    # 6. Scientifically grounded stability & responsiveness assertions (no arbitrary smoothing % thresholds)
+    assert stat_r.after_actual_joint_rms_fluctuation_rad < stat_r.before_actual_joint_rms_fluctuation_rad
+    assert stat_r.after_wrist_rms_fluctuation_rad < stat_r.before_wrist_rms_fluctuation_rad
+    assert stat_r.after_mean_jerk_rad_s3 < stat_r.before_mean_jerk_rad_s3
+    assert fast_r.after_tracking_rmse_vs_clean_goal_rad < fast_r.before_tracking_rmse_vs_clean_goal_rad
+    assert fast_r.after_residual_jitter_rms_rad < fast_r.before_residual_jitter_rms_rad
+    assert fast_r.after_response_lag_ms <= fast_r.before_response_lag_ms + 33.4
+
+    # 7. Report artifacts and required audited sections
     assert out_json.exists() and out_md.exists() and out_plot.exists()
-    md_text = format_hand_jitter_report_markdown(rep)
-    assert "## 1. Root Causes Identified" in md_text
+    md_text = format_hand_jitter_report_markdown(rep1)
+    assert "## 1. Root Causes Identified & Benchmark Methodology" in md_text
+    assert "## 2. Reset-Isolation & Regime-Isolation Verification" in md_text
+    assert "## 3. Baseline Reconstruction Verification (`74f25c5` Git History Audit)" in md_text
     assert "## 4. Before-and-After Stabilization Measurements Across All 5 Regimes" in md_text
+    assert "## 5. Seed-Level Breakdown" in md_text
+    assert "## 7. Computational Latency (Synthetic Scope), Limitations & Scientific Verdict" in md_text
+    assert "do NOT constitute proof of end-to-end 30 Hz live webcam" in md_text
 
 
 

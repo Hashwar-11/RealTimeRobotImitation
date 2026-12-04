@@ -611,6 +611,41 @@ class UnitreeG1Retargeter:
         )
         self._last_lower_body_q = np.zeros(len(self.lower_body_qpos_indices), dtype=np.float64)
 
+    def reset(self) -> None:
+        """Deterministically resets all internal IK data and temporal retargeting history to initial state."""
+        init_l_hand = _compute_revo_5finger_hand_joints(None, "left")
+        init_r_hand = _compute_revo_5finger_hand_joints(None, "right")
+        self._last_l_hand_q = init_l_hand.copy()
+        self._last_r_hand_q = init_r_hand.copy()
+        self._l_hand_initialized = False
+        self._r_hand_initialized = False
+        self._prev3_l_raw_hand_q = init_l_hand.copy()
+        self._prev3_r_raw_hand_q = init_r_hand.copy()
+        self._prev2_l_raw_hand_q = init_l_hand.copy()
+        self._prev2_r_raw_hand_q = init_r_hand.copy()
+        self._prev_l_raw_hand_q = init_l_hand.copy()
+        self._prev_r_raw_hand_q = init_r_hand.copy()
+        self._prev_l_raw_step = np.zeros_like(init_l_hand)
+        self._prev_r_raw_step = np.zeros_like(init_r_hand)
+        self._l_hand_trend_ema = np.zeros_like(init_l_hand)
+        self._r_hand_trend_ema = np.zeros_like(init_r_hand)
+        self._l_grasp_energy_ema = 0.0
+        self._r_grasp_energy_ema = 0.0
+        self._last_l_wrist_q = None
+        self._last_r_wrist_q = None
+        self._prev_pose_3d = None
+        self._l_hand_missing_frames = 0
+        self._r_hand_missing_frames = 0
+        self._l_arm_low_conf_frames = 0
+        self._r_arm_low_conf_frames = 0
+
+        mujoco.mj_resetData(self.model, self._ik_data)
+        self._ik_data.qpos[:] = self._base_qpos
+        self._ik_data.qvel[:] = 0.0
+        mujoco.mj_forward(self.model, self._ik_data)
+        self._last_q_controlled = self._base_qpos[self.qpos_indices].copy()
+        self._last_lower_body_q = np.zeros(len(self.lower_body_qpos_indices), dtype=np.float64)
+
     def _group_qpos_indices(self, names: list[str]) -> np.ndarray:
         return np.array([self.qpos_indices[self._name_to_ctrl_idx[n]] for n in names], dtype=int)
 
