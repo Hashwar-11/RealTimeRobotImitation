@@ -56,6 +56,13 @@ from imitation.temporal_bc import (
 )
 from imitation.trajectory import AdaptiveTrajectoryGenerator
 from imitation.visualization import compose_side_by_side, draw_skeleton_overlay
+from imitation.webcam_validation import (
+    WEBCAM_VALIDATION_SCENARIOS,
+    EnvironmentConditions,
+    format_webcam_validation_report_markdown,
+    record_webcam_validation_session,
+    run_webcam_validation_suite,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -433,6 +440,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated deterministic random seeds for the hand jitter benchmark (default: 42,101,202,303,404).",
     )
     parser.add_argument(
+        "--record-webcam-validation",
+        action="store_true",
+        help="Record a synchronized real-world webcam validation session (raw video + Schema v2.0 episode + telemetry).",
+    )
+    parser.add_argument(
+        "--run-webcam-validation",
+        action="store_true",
+        help="Evaluate recorded real-world webcam validation sessions across Non-learning IK, BC v1, and Temporal BC v2.",
+    )
+    parser.add_argument(
+        "--validation-dir",
+        type=Path,
+        default=None,
+        help="Root directory for recorded webcam validation sessions (default: outputs/webcam_validation/sessions).",
+    )
+    parser.add_argument(
+        "--validation-episodes",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Optional held-out real webcam `.npz` episode file(s) to include in `--run-webcam-validation`.",
+    )
+    parser.add_argument(
+        "--validation-scenario",
+        choices=list(WEBCAM_VALIDATION_SCENARIOS.keys()),
+        default="A_stationary_hand",
+        help="Scenario ID for `--record-webcam-validation` (A_stationary_hand, B_dynamic_movement, C_tracking_loss, D_environmental_robustness).",
+    )
+    parser.add_argument(
+        "--validation-subscenario",
+        type=str,
+        default="default",
+        help="Sub-scenario label for `--record-webcam-validation` (e.g., finger_open_close, wrist_rotation, low_lighting).",
+    )
+    parser.add_argument(
+        "--validation-duration",
+        type=float,
+        default=None,
+        help="Target recording duration in seconds for `--record-webcam-validation` (defaults to scenario recommendation).",
+    )
+    parser.add_argument("--env-distance", type=str, default="nominal_0.6m", help="Camera distance metadata label.")
+    parser.add_argument("--env-lighting", type=str, default="indoor_standard", help="Lighting condition metadata label.")
+    parser.add_argument("--env-orientation", type=str, default="palm_facing_camera", help="Hand orientation metadata label.")
+    parser.add_argument("--env-speed", type=str, default="nominal", help="Movement speed metadata label.")
+    parser.add_argument("--validation-report-json", type=Path, default=None, help="Output JSON path for webcam validation report.")
+    parser.add_argument("--validation-report-md", type=Path, default=None, help="Output Markdown path for webcam validation report.")
+    parser.add_argument("--validation-plot", type=Path, default=None, help="Output 6-panel PNG dashboard for webcam validation.")
+    parser.add_argument(
         "--ego-pip",
         action="store_true",
         help="Show the binocular egocentric head-camera Picture-in-Picture overlay (or press 'e' live).",
@@ -454,6 +509,70 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["MUJOCO_GL"] = args.gl
     elif "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "egl"
+
+    if args.record_webcam_validation:
+        val_root = args.validation_dir or (PROJECT_ROOT / "outputs" / "webcam_validation" / "sessions")
+        bcv2_ckpt = args.bc_v2_policy or (PROJECT_ROOT / "outputs" / "bc_v2_temporal_policy.npz")
+        cam_src: int | str = args.video if args.video is not None else args.camera
+        env_cond = EnvironmentConditions(
+            camera_source=f"webcam:{cam_src}" if isinstance(cam_src, int) else str(cam_src),
+            camera_distance=args.env_distance,
+            lighting=args.env_lighting,
+            hand_orientation=args.env_orientation,
+            movement_speed=args.env_speed,
+            resolution_wh=(args.width, args.height),
+            mirror_mode=not args.no_mirror_robot,
+        )
+        sess_meta = record_webcam_validation_session(
+            output_root=val_root,
+            scenario_id=args.validation_scenario,
+            sub_scenario=args.validation_subscenario,
+            scene_xml_path=args.scene_xml,
+            pose_model_path=args.pose_model,
+            hand_model_path=args.hand_model,
+            bc_v2_checkpoint_path=bcv2_ckpt if bcv2_ckpt.exists() else None,
+            camera_source=cam_src,
+            duration_s=args.validation_duration,
+            width=args.width,
+            height=args.height,
+            hand_stride=args.hand_stride,
+            mirror_robot=not args.no_mirror_robot,
+            headless=args.headless,
+            environment=env_cond,
+        )
+        print(
+            f"[Webcam Validation Recording] session={sess_meta.session_id} | "
+            f"scenario={sess_meta.scenario_id}/{sess_meta.sub_scenario} | "
+            f"status={sess_meta.trial_status} | frames={sess_meta.frame_count} | "
+            f"duration={sess_meta.actual_duration_s:.2f}s | valid={sess_meta.episode_valid}"
+        )
+        if sess_meta.failure_reason:
+            print(f"  Note/Failure: {sess_meta.failure_reason}")
+        return 0 if sess_meta.trial_status == "completed" else 1
+
+    if args.run_webcam_validation:
+        val_root = args.validation_dir or (PROJECT_ROOT / "outputs" / "webcam_validation" / "sessions")
+        out_wv_json = args.validation_report_json or (PROJECT_ROOT / "outputs" / "webcam_validation_report.json")
+        out_wv_md = args.validation_report_md or (PROJECT_ROOT / "outputs" / "webcam_validation_report.md")
+        out_wv_plot = args.validation_plot or (PROJECT_ROOT / "outputs" / "webcam_validation_dashboard.png")
+        bcv1_ckpt = args.bc_policy or (PROJECT_ROOT / "outputs" / "bc_v1_multiep_policy.npz")
+        bcv2_ckpt = args.bc_v2_policy or (PROJECT_ROOT / "outputs" / "bc_v2_temporal_policy.npz")
+        wv_rep = run_webcam_validation_suite(
+            scene_xml_path=args.scene_xml,
+            project_root=PROJECT_ROOT,
+            sessions_root=val_root if val_root.exists() else None,
+            extra_episode_paths=args.validation_episodes,
+            bc_v1_checkpoint_path=bcv1_ckpt if bcv1_ckpt.exists() else None,
+            bc_v2_checkpoint_path=bcv2_ckpt if bcv2_ckpt.exists() else None,
+            output_json=out_wv_json,
+            output_md=out_wv_md,
+            output_plot_png=out_wv_plot,
+        )
+        print(format_webcam_validation_report_markdown(wv_rep))
+        print(f"[Saved Webcam Validation JSON]     {out_wv_json}")
+        print(f"[Saved Webcam Validation Markdown] {out_wv_md}")
+        print(f"[Saved Webcam Validation Plot PNG] {out_wv_plot}")
+        return 0
 
     if args.run_benchmark:
         out_json = args.benchmark_json or (PROJECT_ROOT / "outputs" / "motion_reliability_benchmark.json")
