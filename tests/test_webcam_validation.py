@@ -184,22 +184,43 @@ def test_training_leakage_is_detected_and_excluded(tmp_path: Path) -> None:
     train_ids = load_training_episode_ids(PROJECT_ROOT)
     assert "ep_20261128_131346_dfd312" in train_ids
 
+    paths_to_check = [TRAIN_EP_NPZ]
+    if HELDOUT_TEST_EP_0.exists():
+        # `ep_human_bout_180138_00_f0000_0102` is a contiguous slice of `trajectory_20261126_180138.npz`,
+        # which also provides 7 training episodes -> MUST be caught as same-session leakage!
+        paths_to_check.append(HELDOUT_TEST_EP_0)
+
     rep = run_webcam_validation_suite(
         scene_xml_path=SCENE_XML,
         project_root=PROJECT_ROOT,
-        extra_episode_paths=[TRAIN_EP_NPZ],
+        extra_episode_paths=paths_to_check,
         bc_v1_checkpoint_path=BC_V1_CKPT if BC_V1_CKPT.exists() else None,
         bc_v2_checkpoint_path=BC_V2_CKPT if BC_V2_CKPT.exists() else None,
         allow_training_episodes=False,
     )
     assert rep.leakage_detected is True
     assert len(rep.per_session_results) == 0
-    assert any(f["trial_status"] == "excluded_training_leakage" for f in rep.failed_or_incomplete_trials)
+    assert len(rep.leakage_details) == len(paths_to_check)
+    assert all(f["trial_status"] == "excluded_training_leakage" for f in rep.failed_or_incomplete_trials)
 
 
 def test_heldout_real_webcam_policy_comparison_and_artifacts(tmp_path: Path) -> None:
-    if not HELDOUT_TEST_EP_0.exists() or not BC_V1_CKPT.exists() or not BC_V2_CKPT.exists():
-        pytest.skip("Held-out episode or BC checkpoints not available.")
+    if not HELDOUT_WEBCAM_NPZ.exists() or not BC_V1_CKPT.exists() or not BC_V2_CKPT.exists():
+        pytest.skip("Held-out real webcam episode or BC checkpoints not available.")
+
+    # Extract a short 60-frame slice of the genuinely unseen real webcam recording (`trajectory_20261128_230756.npz`)
+    # into tmp_path so the test verifies genuine unseen 3D-hand replay quickly without touching repo data.
+    raw_d = dict(np.load(HELDOUT_WEBCAM_NPZ, allow_pickle=False))
+    n_slice = min(60, len(raw_d["timestamps"]))
+    sliced_d = {}
+    for k, v in raw_d.items():
+        if v.ndim >= 1 and len(v) == len(raw_d["timestamps"]):
+            sliced_d[k] = v[:n_slice]
+        else:
+            sliced_d[k] = v
+    sliced_d["episode_id"] = np.array("ep_unseen_webcam_slice_test")
+    unseen_ep_path = tmp_path / "ep_unseen_webcam_slice_test.npz"
+    np.savez_compressed(unseen_ep_path, **sliced_d)
 
     out_json = tmp_path / "val_report.json"
     out_md = tmp_path / "val_report.md"
@@ -208,7 +229,7 @@ def test_heldout_real_webcam_policy_comparison_and_artifacts(tmp_path: Path) -> 
     rep = run_webcam_validation_suite(
         scene_xml_path=SCENE_XML,
         project_root=PROJECT_ROOT,
-        extra_episode_paths=[HELDOUT_TEST_EP_0],
+        extra_episode_paths=[unseen_ep_path],
         bc_v1_checkpoint_path=BC_V1_CKPT,
         bc_v2_checkpoint_path=BC_V2_CKPT,
         output_json=out_json,

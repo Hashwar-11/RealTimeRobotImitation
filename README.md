@@ -62,12 +62,16 @@ Live Webcam / Phone USB or IP Camera / Video File / Recorded .npz Episode Replay
    └── Optional Binocular Egocentric Stereo Head Cameras (ego_left_cam | ego_right_cam PIP view)
   │
   ▼
-6. Automated Reliability Benchmarking, Dataset Curation & Readiness Analytics
+6. Automated Reliability Benchmarking, Dataset Curation, Imitation Policies & Validation
    ├── src/imitation/benchmark.py          : 15-scenario deterministic motion reliability benchmark (JSON/CSV/MD)
-   ├── src/imitation/dataset.py            : Hardened Schema v2.0 validator, 4-pillar quality assessor & atomic staging export
-   ├── src/imitation/analytics.py          : Dataset Readiness Audit, duplicate clustering, leakage-free splitting & 6-panel dashboard
+   ├── src/imitation/dataset.py            : Hardened Schema v2.0 validator, 5-pillar quality assessor & atomic staging export
+   ├── src/imitation/analytics.py          : Dataset Readiness Audit, source-session & sub-sequence leakage grouping, per-partition 3D hand coverage & 6-panel dashboard
    ├── src/imitation/metrics.py            : Lifecycle TrajectoryRecorder (start/pause/resume/stop/save/discard) & 6-panel plots
-   ├── src/imitation/imitation_learning.py : Supervised Behavioral Cloning (Linear Ridge baseline + 2-Layer ReLU MLP)
+   ├── src/imitation/imitation_learning.py : Behavior Cloning v1 (84-D single-frame ReLU MLP + linear skip)
+   ├── src/imitation/temporal_bc.py        : Temporal Behavior Cloning v2 (K=4 causal TCN, 110-D window, exponential hand-persistence decay)
+   ├── src/imitation/policy_benchmark.py   : 12-scenario comparative policy robustness & recovery benchmark
+   ├── src/imitation/hand_diagnostics.py   : 5-seed reset-isolated hand jitter diagnosis & stabilization benchmark
+   ├── src/imitation/webcam_validation.py  : Real-world webcam validation recorder, SHA-256 parity multi-policy replay & session-lineage leakage guard
    └── src/imitation/rl_env.py             : Gymnasium-compatible HumanoidImitationRLEnv with decomposed rewards
 ```
 
@@ -136,7 +140,7 @@ uv run humanoid-imitate \
   --benchmark-report outputs/motion_reliability_benchmark.md
 ```
 
-### 6. Run Dataset Readiness Audit & Demonstration Analytics (Inventory, Diversity, Duplicates, Leakage-Free Splits)
+### 6. Run Dataset Readiness Audit & Demonstration Analytics (Inventory, Diversity, Session-Lineage Duplicates, Leakage-Free Splits)
 ```bash
 uv run humanoid-imitate \
   --analyze-dataset outputs/demo_dataset_curated \
@@ -144,6 +148,59 @@ uv run humanoid-imitate \
   --readiness-report outputs/curated_readiness_report.md \
   --split-manifest outputs/curated_split_manifest.json \
   --readiness-plot outputs/curated_readiness_dashboard.png
+```
+
+### 7. Collect Real-World Schema v2.0 Webcam Demonstrations & Validation Scenarios (`A`–`D`)
+Record genuinely independent live-webcam sessions (keep hands well-lit and visible; use `--headless` or close unnecessary apps if CPU capture FPS drops):
+```bash
+# Record a Schema v2.0 demonstration episode into the managed dataset
+uv run humanoid-imitate \
+  --dataset-dir outputs/demo_dataset \
+  --task-label "hand_open_close_and_fist"
+# Press 'r' to start/stop & save each independent episode; press 'q' when finished
+
+# Export accepted episodes into the curated bundle
+uv run humanoid-imitate \
+  --dataset-dir outputs/demo_dataset \
+  --export-dataset outputs/demo_dataset_curated \
+  --overwrite-export
+
+# Record dedicated held-out webcam validation scenarios (A_stationary_hand, B_dynamic_movement, C_tracking_loss, D_environmental_robustness)
+uv run humanoid-imitate \
+  --record-webcam-validation \
+  --validation-scenario B_dynamic_movement \
+  --validation-subscenario finger_open_close \
+  --validation-duration 20
+```
+
+### 8. Train & Compare Behavior Cloning v1 vs. Temporal Behavior Cloning v2
+Only run generalization comparisons after `--analyze-dataset` reports `split_feasible=True` across genuinely independent sessions with non-zero 3D hand landmarks in `train`, `val`, and `test`:
+```bash
+uv run humanoid-imitate \
+  --train-bc-v2 outputs/demo_dataset_curated \
+  --bc-v2-policy outputs/bc_v2_temporal_policy.npz \
+  --bc-v2-report-json outputs/bc_v2_comparative_report.json \
+  --bc-v2-report-md outputs/bc_v2_comparative_report.md \
+  --bc-v2-plot outputs/bc_v2_evaluation_dashboard.png
+```
+
+### 9. Run Real-World Webcam Validation Suite (Non-Learning IK vs. BC v1 vs. Temporal BC v2)
+```bash
+uv run humanoid-imitate \
+  --run-webcam-validation \
+  --validation-episodes outputs/trajectory_20261128_230756.npz \
+  --validation-report-json outputs/webcam_validation_report.json \
+  --validation-report-md outputs/webcam_validation_report.md \
+  --validation-plot outputs/webcam_validation_dashboard.png
+```
+
+### 10. Run 5-Seed Hand Jitter Diagnosis & Stabilization Benchmark (Synthetic)
+```bash
+uv run humanoid-imitate \
+  --diagnose-hand-jitter \
+  --hand-jitter-json outputs/hand_jitter_diagnosis_report.json \
+  --hand-jitter-md outputs/hand_jitter_diagnosis_report.md \
+  --hand-jitter-plot outputs/hand_jitter_diagnosis_dashboard.png
 ```
 
 ### Interactive Keyboard Controls (Including Recording Lifecycle)
@@ -182,31 +239,45 @@ Episodes are scored (`0–100`) across 5 weighted dimensions:
 
 ---
 
-## Dataset Readiness Audit & Demonstration Analytics Report (`src/imitation/analytics.py`)
+## Dataset Readiness Audit, Leakage Guard & Generalization Status (`src/imitation/analytics.py`, `src/imitation/webcam_validation.py`)
 
-Before training a Behavioral Cloning policy, `uv run humanoid-imitate --analyze-dataset <path>` audits the collected dataset across 6 orthogonal readiness dimensions (`ReadinessThresholds` engineering heuristics), performs SHA-256 and 64-step resampled trajectory near-duplicate clustering, generates a leakage-free episode-level `train / val / test` split manifest, and renders a 6-panel visual analytics dashboard.
+Before training or evaluating a Behavioral Cloning policy, `uv run humanoid-imitate --analyze-dataset <path>` audits the dataset across **7 orthogonal readiness dimensions** (`ReadinessThresholds` engineering heuristics), performs exact file SHA-256, trajectory-content SHA-256, **source-session lineage grouping**, **contiguous sub-sequence containment detection**, and 64-step resampled trajectory near-duplicate clustering, generates a leakage-free session-level `train / val / test` split manifest with **per-partition raw 3D hand landmark visibility**, and renders a 6-panel visual analytics dashboard.
+
+### Recent Leakage-Guard & Audit Hardening Update
+- **Source-Session & Sub-Sequence Leakage Blocking (`src/imitation/analytics.py`):** `extract_source_session_id()` and `_is_contiguous_subsequence()` group contiguous bouts sliced from the same parent recording (e.g., the 11 `ep_human_bout_180138_*` bouts sliced from `outputs/trajectory_20261126_180138.npz`) into **one indivisible cluster** so slices from one continuous recording can never straddle `train`, `val`, and `test` partitions.
+- **Non-Episode Artifact Exclusion (`src/imitation/analytics.py`):** `_discover_episode_files()` now excludes all policy checkpoints (`*policy*.npz`), `consolidated_dataset.npz`, and `validation_telemetry.npz` from episode inventories.
+- **Per-Partition 3D Hand Landmark Gate (`src/imitation/analytics.py`):** `DatasetSplitManifest` tracks `train/val/test_raw_hand_3d_frames` and percentages, and `_assess_dataset_readiness()` explicitly scores `raw_3d_hand_landmark_coverage` so datasets with `0%` 3D hand landmarks in `val`/`test` are never mistaken for hand-imitation-ready.
+- **Webcam Validation Session-Lineage Leakage Check (`src/imitation/webcam_validation.py`):** `load_training_source_sessions()` checks both direct `episode_id` overlap and shared parent recording sessions, excluding same-session slices (such as `ep_human_bout_180138_00_f0000_0102` and `ep_human_bout_180138_07_f0831_0960`) from held-out webcam validation when their parent session was used in training.
 
 ### 1. Curated Schema v2.0 Export Audit (`outputs/demo_dataset_curated`)
 - **Generated Artifacts:** [outputs/curated_readiness_report.md](outputs/curated_readiness_report.md), [outputs/curated_readiness_report.json](outputs/curated_readiness_report.json), [outputs/curated_split_manifest.json](outputs/curated_split_manifest.json), [outputs/curated_readiness_dashboard.png](outputs/curated_readiness_dashboard.png)
-- **Overall Readiness Verdict:** **`INSUFFICIENT_DATA`** (Single episode cannot populate disjoint 3-way train/val/test partitions)
+- **Overall Readiness Verdict:** **`INSUFFICIENT_DATA`** (Only `2` independent recording sessions exist once the `11` slices from `trajectory_20261126_180138.npz` are locked into a single cluster; cannot populate a leakage-free 3-way split, and `0` accepted live-webcam Schema v2.0 episodes are present)
 
 | Readiness Dimension | Status | Measured Value | Heuristic Threshold | Audit Finding |
 |---|---|---|---|---|
-| `dataset_size_unique_episodes` | **INSUFFICIENT** | `1` unique accepted episode (`1` file) | `ready >= 10`, `limited >= 3` | Minimum 3 unique clusters required for disjoint train/val/test partitions |
-| `demonstration_duration_and_frames` | **INSUFFICIENT** | `5.52 s` (`139` valid frames) | `ready >= 45s / 1000f`, `limited >= 10s / 250f` | Below 10.0s / 250-frame minimum for a multi-episode baseline |
-| `signal_completeness_and_integrity` | **READY** | `100.0%` control/sim completeness, `0` corruptions | `0` corruptions, `ready >= 95%` | All 24 control/kinematic/force signals 100% finite; missing hands (`40.3%` L, `14.4%` R) cleanly masked by `hand_scores` |
-| `joint_coverage_and_motion_diversity` | **LIMITED** | `39 / 39` active joints (`100.0%`), `40.6%` mean limit utilization, `702` reversals | `active_fraction >= 35%` | All 39 joints achieve $\text{ROM} \ge 0.05\text{ rad}$, but `1` joint (`waist_roll_joint`, $\text{std} = 0.0132\text{ rad}$) has low variation due to off-screen hip lock |
-| `temporal_and_state_action_alignment` | **READY** | Nominal `25.00 FPS` (`dt = 40.00 ± 0.00 ms`), `0` sync anomalies | `0` monotonic/dup/drift anomalies, verified causal chain | Presentation timeline (`timestamps`) separated from CPU wall-clock (`control_timestamps`, mean `67.91 ms`); `Ref->Actual` mean lag `0.0112 rad` |
-| `duplicate_contamination_and_split_feasibility` | **INSUFFICIENT** | `1` unique cluster, `0.0%` contamination, `split_feasible = False` | `>= 3` unique clusters, `0` cross-partition leakage | Preserves episode in `train` (`139` frames) with `0` leakage, but flags 3-way holdout split as infeasible |
+| `dataset_size_unique_episodes` | **INSUFFICIENT** | `2` independent session clusters / `12` unique accepted episodes (`12` files) | `ready >= 10`, `limited >= 3` | Minimum 3 independent sessions required for leakage-free `train`/`val`/`test` partitions |
+| `demonstration_duration_and_frames` | **READY** | `77.66 s` (`1,450` valid frames) | `ready >= 45s / 1000f`, `limited >= 10s / 250f` | Meets raw duration/frame count heuristic, but dominated by 1 legacy v1.0 session (`72.14 s`) |
+| `signal_completeness_and_integrity` | **READY** | `100.0%` core completeness, `0` corruptions | `0` corruptions, `ready >= 95%` | All core control/kinematic/force signals are 100% finite and within MuJoCo joint limits |
+| `joint_coverage_and_motion_diversity` | **LIMITED** | `39 / 39` active joints (`100.0%`), `60.8%` mean util | `active_fraction >= 35%` | `1` joint (`waist_roll_joint`, $\text{std} = 0.0089\text{ rad}$) has low variation due to hip lock |
+| `temporal_and_state_action_alignment` | **READY** | Nominal `21.3 FPS`, `0` sync anomalies | `0` monotonic/dup/drift anomalies, verified causal chain | `11/12` bouts are replayed from legacy v1.0 (`control_timestamps = t + 0.001 s`); `Ref->Actual` mean lag `0.0064 rad` |
+| `duplicate_contamination_and_split_feasibility` | **INSUFFICIENT** | `2` unique clusters, `83.3%` same-session contamination, `split_feasible = False` | `>= 3` unique clusters, `0` cross-partition leakage | All `11` `ep_human_bout_180138_*` slices locked in `cluster_001_val`; `ep_20261128_131346_dfd312` in `cluster_000_train`; `test = []` |
+| `raw_3d_hand_landmark_coverage` | **LIMITED** | `1 / 12` eps, `8.7%` frames (`tr/va/te = 91% / 0% / 0%`) | `ready >= 60%` frames & non-zero val/test 3D hands | Only `ep_20261128_131346_dfd312` (from `Videos/input1.mp4`) has raw 21x3 3D hand landmarks; all `11` v1.0 slices have `0.0%` |
 
 ### 2. Full `outputs/` Directory Audit (Raw + Managed + Curated Files)
 - **Generated Artifacts:** [outputs/all_outputs_readiness_report.md](outputs/all_outputs_readiness_report.md), [outputs/all_outputs_readiness_report.json](outputs/all_outputs_readiness_report.json), [outputs/all_outputs_split_manifest.json](outputs/all_outputs_split_manifest.json), [outputs/all_outputs_readiness_dashboard.png](outputs/all_outputs_readiness_dashboard.png)
-- **Exact Duplicate Contamination Detected (`50.0%`):** Found `4` episode `.npz` files (`89.17 s`, `1,733` frames), but cryptographic SHA-256 and trajectory-content hashing identified that **3 of the 4 files are exact duplicates** of the same `input1.mp4` demonstration (`outputs/input1_traj.npz`, `outputs/demo_dataset/episodes/ep_20261128_131346_dfd312.npz`, and `outputs/demo_dataset_curated/episodes/ep_20261128_131346_dfd312.npz`), reducing the dataset to **`2` unique demonstrations** (`78.13 s`, `1,455` unique frames).
-- **Legacy Schema v1.0 Incompatibility Detected:** The second unique recording (`outputs/trajectory_20261126_180138.npz`, `1,316` frames, `72.61 s`) was recorded under legacy **Schema v1.0** (`schema_version_distribution = {'2.0': 3, '1.0': 1}`), which lacks `q_ref`, `v_ref`, `a_ref`, `j_ref`, `q_ctrl_cmd`, `control_timestamps`, and `frame_indices` (`same_step_causal_chain_verified = False`, `440` irregular wall-clock intervals, `14` dropped frame intervals).
-- **Recommended Next Steps Before BC Training:**
-  1. Collect at least **9 additional distinct Schema v2.0 demonstrations** (`~40–60 s` of accepted motion) so `DemonstrationDatasetManager` exports $\ge 10$ unique clusters for a leakage-free `70 / 15 / 15` train/val/test split.
-  2. Do not mix legacy Schema v1.0 files (`trajectory_20261126_180138.npz`) with Schema v2.0 episodes, or upgrade them by replaying through `--replay-episode`.
-  3. Either record full-torso demonstrations where hips are visible to exercise `waist_roll_joint`, or freeze/mask `waist_roll_joint` during upper-body BC policy training.
+- **Inventory & True Independent Sessions:** Discovers `27` episode `.npz` files (excluding policy checkpoints and `consolidated_dataset.npz`), deduplicating to `14` unique SHA-256 files (`13` exact duplicates across `demo_dataset/`, `demo_dataset_curated/`, and `input1_traj.npz`) originating from only **`3` genuinely independent recordings**:
+  1. `Videos/input1.mp4` $\to$ `ep_20261128_131346_dfd312` (`139` frames, `5.52 s`, 25.00 FPS, pre-recorded MP4 video, Schema v2.0 `accepted`, `94.15/100`, L/R 3D hands `59.7%` / `85.6%`).
+  2. `outputs/trajectory_20261126_180138.npz` (`1,316` frames, `72.61 s`, Legacy Schema v1.0, `0%` raw 3D hand landmarks; sliced into the `11` `ep_human_bout_180138_*` files, now locked together into `1` session cluster).
+  3. `outputs/trajectory_20261128_230756.npz` $\to$ `ep_20261128_180455_54e7be` (`1,512` frames, `180.79 s`, live webcam `monocular_rgb_640x480`, Schema v2.0 **`review_required`**, `81.53/100`, `8.36 FPS` with `98.6%` intervals `> 85 ms`, `91.0%` frames in `neutral_relax`, L/R 3D hands `31.6%` / `14.1%`, excluded from curated dataset).
+- **Overall Verdict:** **`INSUFFICIENT_DATA`** (`2` independent accepted session clusters, `88.9%` duplicate/same-session contamination, `split_feasible = False`, `causal_chain = False` due to legacy v1.0 file).
+
+### 3. Real-World Webcam Validation & Generalization Readiness Status
+- **Generated Artifacts:** [outputs/webcam_validation_report.md](outputs/webcam_validation_report.md), [outputs/webcam_validation_report.json](outputs/webcam_validation_report.json), [outputs/webcam_validation_dashboard.png](outputs/webcam_validation_dashboard.png)
+- On the sole genuinely unseen live-webcam Schema v2.0 recording (`ep_20261128_180455_54e7be`, `1,512` frames, `0` leaked training sessions), **Analytical IK (`non_learning_ik`)** significantly outperforms the current under-trained learned policies (`overall RMSE = 0.2033 rad`, `wrist = 0.0712 rad`, `finger = 0.2534 rad` vs. `BC v1: 0.4720 / 0.7525 / 0.3950 rad` and `Temporal BC v2: 0.5225 / 0.8555 / 0.4147 rad`), reflecting severe training-set starvation (`127` raw 3D hand-landmark frames in training).
+- **Required Next Steps Before Valid BC v1 vs. Temporal BC v2 Generalization Experiments:**
+  1. Collect at least **`10+` genuinely independent live-webcam Schema v2.0 episodes** with MediaPipe `HandLandmarker` active (`left_hand_3d`/`right_hand_3d` visible across both hands, covering hand open/close, fist formation, individual finger articulation, wrist rotation, wrist flexion/extension, slow/fast speeds, combined wrist+finger, and bimanual motion) at stable capture FPS (`>= 15–25 FPS`, `< 10%` intervals `> 85 ms`).
+  2. Capture dedicated held-out live validation scenarios (`A_stationary_hand`, `B_dynamic_movement`, `C_tracking_loss`, `D_environmental_robustness`) via `--record-webcam-validation`.
+  3. Re-run `--analyze-dataset` to confirm `split_feasible=True` and non-zero 3D hand landmarks in `train`, `val`, and `test`, then retrain and compare BC v1 vs. Temporal BC v2.
 
 ---
 
@@ -215,6 +286,7 @@ Before training a Behavioral Cloning policy, `uv run humanoid-imitate --analyze-
 1. **Monocular 3D Depth & Uncalibrated Intrinsics:** `human_pose_3d` relies on MediaPipe's monocular metric world estimation rather than stereo depth or AprilTag extrinsic calibration; `human_pose_2d` is recorded alongside `human_pose_3d` so future multi-view or depth-calibrated pipelines can re-triangulate 3D poses offline.
 2. **Kinematic Upper-Body Execution on Welded Standing Base:** While `q_actual` and `q_dot_actual` are read from MuJoCo `data.qpos`/`data.qvel` after closed-loop `JointPDController` integration and `mj_kinematics` + `mj_collision`, full multi-substep `mj_step` contact dynamics with external manipulable objects is not yet enabled by default (`simulated_contact_forces_n` is `0.0 N` in free-air demonstrations).
 3. **Hand Self-Collision Capsule Overlaps:** Adjacent finger collision capsules in `g1_with_revo_hands.xml` report geom overlaps during tight fist closure; adding `<exclude>` pairs for adjacent finger links in the MJCF will clean up self-collision counts.
+4. **CPU Live-Webcam Capture Throughput & Real Demonstration Collection Gap:** End-to-end 30 Hz capture (`<= 33.3 ms`) is not achieved on CPU-only monocular webcam inference (`outputs/trajectory_20261128_230756.npz` averaged `8.36 FPS` with `98.6%` intervals `> 85 ms` and `91.0%` `neutral_relax` frames), and `0` accepted live-webcam Schema v2.0 episodes are currently in `outputs/demo_dataset_curated`. Collecting clean multi-session Schema v2.0 webcam recordings with strong hand visibility remains required before valid BC generalization experiments.
 
 ---
 

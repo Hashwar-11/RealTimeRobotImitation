@@ -40,6 +40,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import cv2
 import numpy as np
 
@@ -109,6 +110,7 @@ class EpisodeSummaryRecord:
     storage_bytes: int
     file_sha256: str
     trajectory_content_sha256: str
+    source_session_id: str = ""
     is_exact_duplicate: bool = False
     duplicate_of_episode_id: str | None = None
 
@@ -262,7 +264,7 @@ class DuplicatePairRecord:
 
     episode_a: str
     episode_b: str
-    duplicate_type: str  # "exact_file_sha256", "exact_trajectory_content", or "near_duplicate_trajectory"
+    duplicate_type: str  # "exact_file_sha256", "exact_trajectory_content", "same_source_session", "subsequence_of_session", or "near_duplicate_trajectory"
     trajectory_rmse_rad: float
     mean_pearson_correlation: float
     duration_diff_s: float
@@ -271,12 +273,14 @@ class DuplicatePairRecord:
 
 @dataclass
 class DuplicateAnalysisReport:
-    """Phase-6 Exact & Conservative Near-Duplicate Detection Report."""
+    """Phase-6 Exact, Source-Session Lineage, Sub-Sequence & Conservative Near-Duplicate Detection Report."""
 
     near_duplicate_rmse_threshold_rad: float
     near_duplicate_corr_threshold: float
     exact_file_duplicate_groups: list[list[str]] = field(default_factory=list)
     exact_trajectory_duplicate_groups: list[list[str]] = field(default_factory=list)
+    same_source_session_groups: list[list[str]] = field(default_factory=list)
+    subsequence_groups: list[list[str]] = field(default_factory=list)
     near_duplicate_clusters: list[list[str]] = field(default_factory=list)
     duplicate_pairs: list[DuplicatePairRecord] = field(default_factory=list)
     unique_cluster_count: int = 0
@@ -285,7 +289,7 @@ class DuplicateAnalysisReport:
 
 @dataclass
 class DatasetSplitManifest:
-    """Phase-7 Reproducible, Leakage-Free Episode-Level Train/Validation/Test Split Manifest."""
+    """Phase-7 Reproducible, Leakage-Free Session/Episode-Level Train/Validation/Test Split Manifest."""
 
     seed: int
     train_ratio_requested: float
@@ -301,6 +305,12 @@ class DatasetSplitManifest:
     train_frames: int = 0
     val_frames: int = 0
     test_frames: int = 0
+    train_raw_hand_3d_frames: int = 0
+    val_raw_hand_3d_frames: int = 0
+    test_raw_hand_3d_frames: int = 0
+    train_raw_hand_3d_pct: float = 0.0
+    val_raw_hand_3d_pct: float = 0.0
+    test_raw_hand_3d_pct: float = 0.0
     cluster_assignments: dict[str, list[str]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
@@ -412,17 +422,91 @@ def _compute_trajectory_content_sha256(npz_data: dict[str, np.ndarray]) -> str:
     return h.hexdigest()
 
 
+_SOURCE_FILE_RE = re.compile(r"source=([^\s;\[]+)")
+_HUMAN_BOUT_ID_RE = re.compile(r"^ep_human_bout_([A-Za-z0-9_-]+?)_\d+_f\d+_\d+(?:__.*)?$")
+
+
+def _is_non_episode_npz(path: Path) -> bool:
+    """Returns True for known non-episode `.npz` artifacts (consolidated bundles, policy checkpoints, telemetry)."""
+    name_l = path.name.lower()
+    if name_l in ("consolidated_dataset.npz", "bc_policy.npz", "validation_telemetry.npz"):
+        return True
+    stem_l = path.stem.lower()
+    if "policy" in stem_l:
+        return True
+    return False
+
+
+def extract_source_session_id(
+    episode_id: str,
+    npz_data: dict[str, np.ndarray] | None = None,
+    npz_path: Path | None = None,
+) -> str:
+    """Extracts a canonical parent recording session identifier so slices of one session stay grouped.
+
+    Resolution priority:
+      1. Explicit `source=<filename>[...]` recorded in `camera_metadata` by `replay_and_curate_recorded_sessions_to_v2`.
+      2. Standard bout naming convention `ep_human_bout_<session_tag>_<idx>_f<start>_<end>`.
+      3. Canonical base `episode_id` (stripping any `__<stem>` duplicate-path disambiguator) or file stem.
+    """
+    if npz_data is not None and "camera_metadata" in npz_data:
+        try:
+            cam_meta = str(npz_data["camera_metadata"].item())
+        except Exception:
+            cam_meta = str(npz_data["camera_metadata"])
+        m_src = _SOURCE_FILE_RE.search(cam_meta)
+        if m_src:
+            return Path(m_src.group(1)).stem
+
+    base_ep_id = episode_id.split("__", 1)[0] if "__" in episode_id else episode_id
+    m_bout = _HUMAN_BOUT_ID_RE.match(base_ep_id)
+    if m_bout:
+        return f"human_bout_session:{m_bout.group(1)}"
+
+    if base_ep_id:
+        return base_ep_id
+    return npz_path.stem if npz_path is not None else "unknown_session"
+
+
+def _is_contiguous_subsequence(
+    short_arr: np.ndarray,
+    long_arr: np.ndarray,
+    *,
+    max_mae_rad: float = 2e-3,
+    min_frames: int = 10,
+) -> bool:
+    """Checks whether `short_arr` (M, J) matches a contiguous frame slice inside `long_arr` (N, J)."""
+    if short_arr.ndim != 2 or long_arr.ndim != 2 or short_arr.shape[1] != long_arr.shape[1]:
+        return False
+    m, _ = short_arr.shape
+    n, _ = long_arr.shape
+    if m < min_frames or n <= m:
+        return False
+    if not (np.all(np.isfinite(short_arr)) and np.all(np.isfinite(long_arr))):
+        return False
+
+    # Vectorized pre-filter on first frame (with generous 0.05 rad margin for joint-limit clipping)
+    first_diffs = np.mean(np.abs(long_arr[: n - m + 1] - short_arr[0:1]), axis=1)
+    candidates = np.nonzero(first_diffs <= max(0.05, max_mae_rad * 5.0))[0]
+    for offset in candidates:
+        seg = long_arr[offset : offset + m]
+        if float(np.mean(np.abs(seg - short_arr))) <= max_mae_rad:
+            return True
+    return False
+
+
 def _discover_episode_files(target_path: Path) -> tuple[str, list[tuple[Path, str]]]:
     """Discovers `.npz` episode files from a single file, a curated export, a managed dataset, or a raw directory.
 
-    Excludes `consolidated_dataset.npz` and `bc_policy.npz` from per-episode lists so consolidated bundles
-    are never double-counted as individual episodes.
+    Excludes consolidated bundles (`consolidated_dataset.npz`), policy checkpoints (`*policy*.npz`),
+    and validation telemetry (`validation_telemetry.npz`) from per-episode lists so non-episode archives
+    are never counted as demonstrations.
     """
     if not target_path.exists():
         return "empty", []
 
     if target_path.is_file():
-        if target_path.suffix == ".npz" and target_path.name not in ("consolidated_dataset.npz", "bc_policy.npz"):
+        if target_path.suffix == ".npz" and not _is_non_episode_npz(target_path):
             return "single_episode", [(target_path, "standalone_raw_file")]
         return "empty", []
 
@@ -431,14 +515,14 @@ def _discover_episode_files(target_path: Path) -> tuple[str, list[tuple[Path, st
     if (target_path / "export_manifest.json").exists() and eps_subdir.is_dir():
         files = sorted(
             p for p in eps_subdir.glob("*.npz")
-            if p.name not in ("consolidated_dataset.npz", "bc_policy.npz")
+            if not _is_non_episode_npz(p)
         )
         return ("curated_export" if files else "empty"), [(p, "curated_export") for p in files]
 
     if (target_path / "manifest.json").exists() and eps_subdir.is_dir():
         files = sorted(
             p for p in eps_subdir.glob("*.npz")
-            if p.name not in ("consolidated_dataset.npz", "bc_policy.npz")
+            if not _is_non_episode_npz(p)
         )
         return ("managed_dataset" if files else "empty"), [(p, "managed_raw_store") for p in files]
 
@@ -446,7 +530,7 @@ def _discover_episode_files(target_path: Path) -> tuple[str, list[tuple[Path, st
     discovered: list[tuple[Path, str]] = []
     seen_resolved: set[Path] = set()
     for p in sorted(target_path.rglob("*.npz")):
-        if p.name in ("consolidated_dataset.npz", "bc_policy.npz"):
+        if _is_non_episode_npz(p):
             continue
         res_p = p.resolve()
         if res_p in seen_resolved:
@@ -494,15 +578,24 @@ def _detect_duplicates_and_near_duplicates(
             contamination_ratio=0.0,
         )
 
-    # 1. Exact file SHA-256 groups
+    # 1. Exact file SHA-256, exact trajectory content, and shared source-session lineage groups
     sha_map: dict[str, list[str]] = {}
     content_map: dict[str, list[str]] = {}
+    session_map: dict[str, list[str]] = {}
     for rec in records:
         sha_map.setdefault(rec.file_sha256, []).append(rec.episode_id)
         content_map.setdefault(rec.trajectory_content_sha256, []).append(rec.episode_id)
+        sess_id = rec.source_session_id or extract_source_session_id(
+            rec.episode_id,
+            loaded_payloads.get(rec.episode_id),
+            Path(rec.npz_path) if rec.npz_path else None,
+        )
+        rec.source_session_id = sess_id
+        session_map.setdefault(sess_id, []).append(rec.episode_id)
 
     exact_file_groups = [grp for grp in sha_map.values() if len(grp) > 1]
     exact_traj_groups = [grp for grp in content_map.values() if len(grp) > 1]
+    same_source_session_groups = [sorted(grp) for grp in session_map.values() if len(grp) > 1]
 
     # Mark exact duplicate flags on EpisodeSummaryRecord (first occurrence is canonical)
     for grp in exact_traj_groups:
@@ -513,14 +606,18 @@ def _detect_duplicates_and_near_duplicates(
                     rec.is_exact_duplicate = True
                     rec.duplicate_of_episode_id = canonical
 
-    # 2. Pairwise trajectory similarity on 64-step resampled `q_actual`
+    # 2. Pairwise trajectory similarity on 64-step resampled `q_actual`, plus source-session & subsequence checks
     resampled: dict[str, np.ndarray] = {}
+    q_targets: dict[str, np.ndarray] = {}
     for rec in records:
         d = loaded_payloads.get(rec.episode_id, {})
         if "q_actual" in d and d["q_actual"].ndim == 2 and len(d["q_actual"]) > 0 and np.all(np.isfinite(d["q_actual"])):
             resampled[rec.episode_id] = _resample_trajectory_64(d["q_actual"])
+        if "q_target" in d and d["q_target"].ndim == 2 and len(d["q_target"]) > 0 and np.all(np.isfinite(d["q_target"])):
+            q_targets[rec.episode_id] = np.asarray(d["q_target"], dtype=np.float32)
 
     pairs: list[DuplicatePairRecord] = []
+    subseq_adj: dict[str, set[str]] = {}
     adj: dict[str, set[str]] = {r.episode_id: {r.episode_id} for r in records}
 
     for i in range(n):
@@ -560,6 +657,51 @@ def _detect_duplicates_and_near_duplicates(
                 adj[id_a].add(id_b)
                 adj[id_b].add(id_a)
                 continue
+
+            # Shared source-session lineage (e.g., contiguous bouts sliced from one continuous recording)
+            if ra.source_session_id and ra.source_session_id == rb.source_session_id:
+                pairs.append(
+                    DuplicatePairRecord(
+                        episode_a=id_a,
+                        episode_b=id_b,
+                        duplicate_type="same_source_session",
+                        trajectory_rmse_rad=0.0,
+                        mean_pearson_correlation=1.0,
+                        duration_diff_s=round(dur_diff, 4),
+                        similarity_score=1.0,
+                    )
+                )
+                adj[id_a].add(id_b)
+                adj[id_b].add(id_a)
+                continue
+
+            # Contiguous sub-sequence containment (e.g., sliced bout vs. original continuous session)
+            if id_a in q_targets and id_b in q_targets:
+                qa_t, qb_t = q_targets[id_a], q_targets[id_b]
+                is_sub = (
+                    _is_contiguous_subsequence(qa_t, qb_t)
+                    if len(qa_t) < len(qb_t)
+                    else _is_contiguous_subsequence(qb_t, qa_t)
+                    if len(qb_t) < len(qa_t)
+                    else False
+                )
+                if is_sub:
+                    pairs.append(
+                        DuplicatePairRecord(
+                            episode_a=id_a,
+                            episode_b=id_b,
+                            duplicate_type="subsequence_of_session",
+                            trajectory_rmse_rad=0.0,
+                            mean_pearson_correlation=1.0,
+                            duration_diff_s=round(dur_diff, 4),
+                            similarity_score=1.0,
+                        )
+                    )
+                    adj[id_a].add(id_b)
+                    adj[id_b].add(id_a)
+                    subseq_adj.setdefault(id_a, set()).add(id_b)
+                    subseq_adj.setdefault(id_b, set()).add(id_a)
+                    continue
 
             if id_a not in resampled or id_b not in resampled:
                 continue
@@ -631,6 +773,25 @@ def _detect_duplicates_and_near_duplicates(
                     queue.append(nxt)
         all_clusters.append(sorted(comp))
 
+    # Build subsequence connected components for explicit reporting
+    subseq_groups: list[list[str]] = []
+    sub_visited: set[str] = set()
+    for node in sorted(subseq_adj.keys()):
+        if node in sub_visited:
+            continue
+        comp_s: list[str] = []
+        q_s = [node]
+        sub_visited.add(node)
+        while q_s:
+            curr = q_s.pop(0)
+            comp_s.append(curr)
+            for nxt in sorted(subseq_adj.get(curr, set())):
+                if nxt not in sub_visited:
+                    sub_visited.add(nxt)
+                    q_s.append(nxt)
+        if len(comp_s) > 1:
+            subseq_groups.append(sorted(comp_s))
+
     near_dup_clusters = [c for c in all_clusters if len(c) > 1]
     unique_clusters = len(all_clusters)
     contamination = float((n - unique_clusters) / max(n, 1))
@@ -640,11 +801,39 @@ def _detect_duplicates_and_near_duplicates(
         near_duplicate_corr_threshold=thresholds.near_duplicate_corr_threshold,
         exact_file_duplicate_groups=exact_file_groups,
         exact_trajectory_duplicate_groups=exact_traj_groups,
+        same_source_session_groups=same_source_session_groups,
+        subsequence_groups=subseq_groups,
         near_duplicate_clusters=near_dup_clusters,
         duplicate_pairs=pairs,
         unique_cluster_count=unique_clusters,
         contamination_ratio=round(contamination, 4),
     )
+
+
+def _count_raw_hand_3d_frames(ep_ids: list[str], loaded_payloads: dict[str, dict[str, np.ndarray]] | None) -> int:
+    """Counts frames where either left_hand_3d or right_hand_3d has finite 21x3 landmarks."""
+    if not loaded_payloads:
+        return 0
+    total = 0
+    for eid in ep_ids:
+        d = loaded_payloads.get(eid)
+        if not d:
+            continue
+        n_f = len(d.get("timestamps", []))
+        if n_f == 0:
+            continue
+        lh_ok = (
+            np.all(np.isfinite(d["left_hand_3d"].reshape(n_f, -1)), axis=1)
+            if "left_hand_3d" in d and len(d["left_hand_3d"]) == n_f
+            else np.zeros(n_f, dtype=bool)
+        )
+        rh_ok = (
+            np.all(np.isfinite(d["right_hand_3d"].reshape(n_f, -1)), axis=1)
+            if "right_hand_3d" in d and len(d["right_hand_3d"]) == n_f
+            else np.zeros(n_f, dtype=bool)
+        )
+        total += int(np.sum(lh_ok | rh_ok))
+    return total
 
 
 def generate_leakage_free_splits(
@@ -656,6 +845,7 @@ def generate_leakage_free_splits(
     val_ratio: float = 0.15,
     test_ratio: float = 0.15,
     include_review_required: bool = False,
+    loaded_payloads: dict[str, dict[str, np.ndarray]] | None = None,
 ) -> DatasetSplitManifest:
     """Phase-7 Deterministic Episode-Level Dataset Splitter with Duplicate-Cluster Grouping (Zero Leakage)."""
     if abs((train_ratio + val_ratio + test_ratio) - 1.0) > 1e-5:
@@ -753,7 +943,7 @@ def generate_leakage_free_splits(
                 test_eps.extend(cl)
             cluster_map[f"cluster_{idx:03d}_{part}"] = cl
 
-    # Verify zero leakage across partitions
+    # Verify zero leakage across partitions (episode IDs, duplicate pairs, AND shared source sessions)
     set_tr, set_va, set_te = set(train_eps), set(val_eps), set(test_eps)
     no_overlap = (len(set_tr & set_va) == 0) and (len(set_tr & set_te) == 0) and (len(set_va & set_te) == 0)
     cluster_leak = False
@@ -764,6 +954,38 @@ def generate_leakage_free_splits(
             part_b = "train" if b in set_tr else ("val" if b in set_va else "test")
             if part_a != part_b:
                 cluster_leak = True
+
+    session_lookup = {
+        r.episode_id: (r.source_session_id or extract_source_session_id(r.episode_id))
+        for r in eligible
+    }
+    sess_tr = {session_lookup[e] for e in train_eps}
+    sess_va = {session_lookup[e] for e in val_eps}
+    sess_te = {session_lookup[e] for e in test_eps}
+    if (sess_tr & sess_va) or (sess_tr & sess_te) or (sess_va & sess_te):
+        cluster_leak = True
+
+    tr_f = sum(frame_lookup[e] for e in train_eps)
+    va_f = sum(frame_lookup[e] for e in val_eps)
+    te_f = sum(frame_lookup[e] for e in test_eps)
+    tr_h = _count_raw_hand_3d_frames(train_eps, loaded_payloads)
+    va_h = _count_raw_hand_3d_frames(val_eps, loaded_payloads)
+    te_h = _count_raw_hand_3d_frames(test_eps, loaded_payloads)
+    tr_h_pct = round(100.0 * tr_h / max(tr_f, 1), 2) if tr_f > 0 else 0.0
+    va_h_pct = round(100.0 * va_h / max(va_f, 1), 2) if va_f > 0 else 0.0
+    te_h_pct = round(100.0 * te_h / max(te_f, 1), 2) if te_f > 0 else 0.0
+
+    if loaded_payloads is not None and split_feasible:
+        missing_parts = [
+            name
+            for name, frames, h_frames in (("train", tr_f, tr_h), ("val", va_f, va_h), ("test", te_f, te_h))
+            if frames > 0 and h_frames == 0
+        ]
+        if missing_parts:
+            warnings.append(
+                f"Raw 21x3 3D hand landmarks are completely absent (0.0%) in partition(s): {missing_parts}. "
+                f"Hand-landmark imitation generalization cannot be evaluated on partitions without 3D hand observations."
+            )
 
     return DatasetSplitManifest(
         seed=seed,
@@ -777,9 +999,15 @@ def generate_leakage_free_splits(
         train_episode_ids=train_eps,
         val_episode_ids=val_eps,
         test_episode_ids=test_eps,
-        train_frames=sum(frame_lookup[e] for e in train_eps),
-        val_frames=sum(frame_lookup[e] for e in val_eps),
-        test_frames=sum(frame_lookup[e] for e in test_eps),
+        train_frames=tr_f,
+        val_frames=va_f,
+        test_frames=te_f,
+        train_raw_hand_3d_frames=tr_h,
+        val_raw_hand_3d_frames=va_h,
+        test_raw_hand_3d_frames=te_h,
+        train_raw_hand_3d_pct=tr_h_pct,
+        val_raw_hand_3d_pct=va_h_pct,
+        test_raw_hand_3d_pct=te_h_pct,
         cluster_assignments=cluster_map,
         warnings=warnings,
     )
@@ -1528,6 +1756,7 @@ def _assess_dataset_readiness(
     duplicates: DuplicateAnalysisReport,
     split_manifest: DatasetSplitManifest,
     thresholds: ReadinessThresholds,
+    workspace_and_hand_diversity: WorkspaceAndHandDiversitySummary | None = None,
 ) -> ReadinessAssessmentReport:
     """Phase-8 Multi-Dimensional Dataset Readiness Assessment."""
     dims: list[DimensionReadinessStatus] = []
@@ -1535,24 +1764,26 @@ def _assess_dataset_readiness(
     limitations: list[str] = []
     next_steps: list[str] = []
 
-    # 1. Dataset Size (Unique Accepted Episodes)
+    # 1. Dataset Size (Independent Session Clusters & Unique Accepted Episodes)
     u_acc = inventory.unique_accepted_episodes_count
-    if u_acc >= thresholds.min_unique_accepted_episodes_ready:
+    n_indep = split_manifest.total_unique_clusters
+    eff_eps = min(u_acc, n_indep)
+    if eff_eps >= thresholds.min_unique_accepted_episodes_ready:
         s_size = "ready"
-        exp_size = f"{u_acc} unique accepted episodes meet baseline experiment recommendation (>={thresholds.min_unique_accepted_episodes_ready})."
-    elif u_acc >= thresholds.min_unique_accepted_episodes_limited:
+        exp_size = f"{n_indep} independent accepted session clusters ({u_acc} unique episodes) meet baseline experiment recommendation (>={thresholds.min_unique_accepted_episodes_ready})."
+    elif eff_eps >= thresholds.min_unique_accepted_episodes_limited:
         s_size = "limited"
-        exp_size = f"{u_acc} unique accepted episodes allow a minimal 3-way split (>={thresholds.min_unique_accepted_episodes_limited}), but < {thresholds.min_unique_accepted_episodes_ready} recommended for baseline BC."
+        exp_size = f"{n_indep} independent accepted session clusters ({u_acc} unique episodes) allow a minimal 3-way split (>={thresholds.min_unique_accepted_episodes_limited}), but < {thresholds.min_unique_accepted_episodes_ready} recommended for baseline BC."
         limitations.append(exp_size)
     else:
         s_size = "insufficient"
-        exp_size = f"Only {u_acc} unique accepted episode(s) available (minimum {thresholds.min_unique_accepted_episodes_limited} required for disjoint train/val/test partitions)."
+        exp_size = f"Only {n_indep} independent accepted session cluster(s) ({u_acc} unique episodes) available (minimum {thresholds.min_unique_accepted_episodes_limited} independent sessions required for leakage-free train/val/test partitions)."
         blocking.append(exp_size)
     dims.append(
         DimensionReadinessStatus(
             dimension="dataset_size_unique_episodes",
             status=s_size,
-            measured_value=f"{u_acc} unique accepted episodes ({inventory.total_episode_files_found} total files)",
+            measured_value=f"{n_indep} independent session clusters / {u_acc} unique accepted episodes ({inventory.total_episode_files_found} total files)",
             threshold_summary=f"ready>={thresholds.min_unique_accepted_episodes_ready}, limited>={thresholds.min_unique_accepted_episodes_limited}",
             explanation=exp_size,
         )
@@ -1718,6 +1949,47 @@ def _assess_dataset_readiness(
         )
     )
 
+    # 7. Raw 3D Hand Landmark Coverage Across Partitions (Schema v2.0 Hand Imitation Readiness)
+    if workspace_and_hand_diversity is not None:
+        raw_any_pct = workspace_and_hand_diversity.raw_any_hand_3d_frame_availability_pct
+        raw_hand_eps = workspace_and_hand_diversity.episodes_with_raw_3d_hand_landmarks
+        val_or_test_missing_hands = split_manifest.split_feasible and (
+            (split_manifest.val_frames > 0 and split_manifest.val_raw_hand_3d_frames == 0)
+            or (split_manifest.test_frames > 0 and split_manifest.test_raw_hand_3d_frames == 0)
+        )
+        if raw_hand_eps == 0 or (val_or_test_missing_hands and raw_any_pct < 25.0):
+            s_hand = "insufficient"
+            exp_hand = (
+                f"Only {raw_hand_eps}/{inventory.unique_episodes_count} unique episodes ({raw_any_pct:.1f}% of frames) "
+                f"contain raw MediaPipe 21x3 3D hand landmarks (train={split_manifest.train_raw_hand_3d_pct:.1f}%, "
+                f"val={split_manifest.val_raw_hand_3d_pct:.1f}%, test={split_manifest.test_raw_hand_3d_pct:.1f}%)."
+            )
+            blocking.append(exp_hand)
+        elif raw_any_pct < 60.0 or val_or_test_missing_hands:
+            s_hand = "limited"
+            exp_hand = (
+                f"Partial 3D hand landmark coverage: {raw_hand_eps}/{inventory.unique_episodes_count} unique episodes "
+                f"({raw_any_pct:.1f}% frames; train={split_manifest.train_raw_hand_3d_pct:.1f}%, "
+                f"val={split_manifest.val_raw_hand_3d_pct:.1f}%, test={split_manifest.test_raw_hand_3d_pct:.1f}%)."
+            )
+            limitations.append(exp_hand)
+        else:
+            s_hand = "ready"
+            exp_hand = (
+                f"Raw 21x3 3D hand landmarks present in {raw_hand_eps}/{inventory.unique_episodes_count} unique episodes "
+                f"({raw_any_pct:.1f}% frames; train={split_manifest.train_raw_hand_3d_pct:.1f}%, "
+                f"val={split_manifest.val_raw_hand_3d_pct:.1f}%, test={split_manifest.test_raw_hand_3d_pct:.1f}%)."
+            )
+        dims.append(
+            DimensionReadinessStatus(
+                dimension="raw_3d_hand_landmark_coverage",
+                status=s_hand,
+                measured_value=f"{raw_hand_eps}/{inventory.unique_episodes_count} eps, {raw_any_pct:.1f}% frames (tr/va/te={split_manifest.train_raw_hand_3d_pct:.0f}%/{split_manifest.val_raw_hand_3d_pct:.0f}%/{split_manifest.test_raw_hand_3d_pct:.0f}%)",
+                threshold_summary="ready>=60% frames & non-zero val/test 3D hands",
+                explanation=exp_hand,
+            )
+        )
+
     # Overall verdict rule:
     # Any "insufficient" dimension (especially alignment, size, or split feasibility) -> "insufficient_data"
     # Otherwise any "limited" dimension -> "ready_with_significant_limitations"
@@ -1731,12 +2003,18 @@ def _assess_dataset_readiness(
         overall = "ready_for_baseline_experiment"
 
     # Concrete actionable recommendations
-    if u_acc < thresholds.min_unique_accepted_episodes_ready:
-        needed_eps = max(0, thresholds.min_unique_accepted_episodes_ready - u_acc)
+    if eff_eps < thresholds.min_unique_accepted_episodes_ready:
+        needed_eps = max(0, thresholds.min_unique_accepted_episodes_ready - eff_eps)
         needed_dur = max(0.0, thresholds.min_accepted_duration_s_ready - u_dur)
         next_steps.append(
-            f"Collect at least {needed_eps} additional distinct demonstration episodes (~{needed_dur:.0f}s more accepted motion) "
-            f"so train/val/test partitions contain >= 10 unique clusters."
+            f"Collect at least {needed_eps} additional genuinely independent Schema v2.0 webcam demonstration sessions "
+            f"(~{needed_dur:.0f}s more accepted motion) with MediaPipe HandLandmarker active so train/val/test partitions "
+            f"contain >= {thresholds.min_unique_accepted_episodes_ready} independent session clusters."
+        )
+    if len(duplicates.same_source_session_groups) > 0:
+        next_steps.append(
+            f"Detected {len(duplicates.same_source_session_groups)} shared source-session group(s) (contiguous slices from the same recording); "
+            f"they are locked into single indivisible clusters to prevent temporal boundary leakage."
         )
     if len(duplicates.exact_trajectory_duplicate_groups) > 0:
         next_steps.append(
@@ -1842,6 +2120,7 @@ def analyze_dataset_readiness(
                 storage_bytes=f_size,
                 file_sha256=f_sha,
                 trajectory_content_sha256=c_sha,
+                source_session_id=extract_source_session_id(ep_key, d, npz_file),
             )
         )
 
@@ -1905,7 +2184,7 @@ def analyze_dataset_readiness(
         loaded_payloads,
         validation_reports,
     )
-    split_man = generate_leakage_free_splits(records, dup_report, seed=seed)
+    split_man = generate_leakage_free_splits(records, dup_report, seed=seed, loaded_payloads=loaded_payloads)
     ws_hand_div = _analyze_workspace_arm_hand_and_protocol_diversity(
         unique_records,
         loaded_payloads,
@@ -1919,6 +2198,7 @@ def analyze_dataset_readiness(
         dup_report,
         split_man,
         th,
+        workspace_and_hand_diversity=ws_hand_div,
     )
 
     report = CompleteDatasetAuditReport(
@@ -2095,14 +2375,20 @@ def format_readiness_report_markdown(report: CompleteDatasetAuditReport) -> str:
         f"- **Exact Trajectory Content Duplicate Groups:** `{dup.exact_trajectory_duplicate_groups}`"
     )
     lines.append(
-        f"- **Near-Duplicate Clusters:** `{dup.near_duplicate_clusters}` (Contamination ratio: `{dup.contamination_ratio * 100.0:.1f}%`)"
+        f"- **Same Source-Session Lineage Groups:** `{dup.same_source_session_groups}`"
+    )
+    lines.append(
+        f"- **Contiguous Sub-Sequence Containment Groups:** `{dup.subsequence_groups}`"
+    )
+    lines.append(
+        f"- **Indivisible Duplicate / Session Clusters:** `{dup.near_duplicate_clusters}` (Contamination ratio: `{dup.contamination_ratio * 100.0:.1f}%`)"
     )
     lines.append(
         f"- **Split Feasibility (`seed={sp.seed}`):** `split_feasible={sp.split_feasible}`, "
         f"`leakage_free_verified={sp.leakage_free_verified}` | "
-        f"Train: `{len(sp.train_episode_ids)}` eps (`{sp.train_frames}`f), "
-        f"Val: `{len(sp.val_episode_ids)}` eps (`{sp.val_frames}`f), "
-        f"Test: `{len(sp.test_episode_ids)}` eps (`{sp.test_frames}`f)"
+        f"Train: `{len(sp.train_episode_ids)}` eps (`{sp.train_frames}`f, 3D hands `{sp.train_raw_hand_3d_pct:.1f}%`), "
+        f"Val: `{len(sp.val_episode_ids)}` eps (`{sp.val_frames}`f, 3D hands `{sp.val_raw_hand_3d_pct:.1f}%`), "
+        f"Test: `{len(sp.test_episode_ids)}` eps (`{sp.test_frames}`f, 3D hands `{sp.test_raw_hand_3d_pct:.1f}%`)"
     )
     for w in sp.warnings:
         lines.append(f"  - *Split Warning:* {w}")

@@ -2167,19 +2167,176 @@ def test_multi_episode_collection_protocol_curation_and_diversity_analytics(tmp_
     assert wh.episodes_with_raw_3d_hand_landmarks == 1
     assert len(wh.protocol_category_episode_counts) == len(COLLECTION_PROTOCOL_CATEGORIES)
 
-    # Split integrity check (4 unique episodes -> 2 train, 1 val, 1 test, 0 overlap)
+    # Same-session leakage protection check:
+    # 3 bouts sliced from `long_session_v1.npz` + 1 short episode = only 2 independent recording sessions!
+    # All 3 bouts MUST be grouped into a single indivisible cluster (`split_feasible=False`, zero cross-session leakage).
     sp = rep_a.split_manifest
-    assert sp.split_feasible is True
+    assert sp.total_unique_clusters == 2
+    assert sp.split_feasible is False
     assert sp.leakage_free_verified is True
+    assert len(rep_a.duplicate_analysis.same_source_session_groups) == 1
+    assert len(rep_a.duplicate_analysis.same_source_session_groups[0]) == 3
     assert len(set(sp.train_episode_ids) & set(sp.val_episode_ids)) == 0
     assert len(set(sp.train_episode_ids) & set(sp.test_episode_ids)) == 0
     assert len(set(sp.val_episode_ids) & set(sp.test_episode_ids)) == 0
+
+    # Adding a 3rd genuinely independent Schema v2.0 session makes a true 3-way split feasible
+    rec_v2_indep = TrajectoryRecorder(joint_names=joint_names, task_label="hand_articulation_v2_indep")
+    rec_v2_indep.episode_id = "ep_short_raw_hands_indep"
+    for i in range(45):
+        t = i / 25.0
+        s = float(np.cos(2.0 * np.pi * 0.65 * t + 0.7))
+        p3d = p3d_long[0].copy()
+        p3d[15] = [-0.20 + 0.16 * s, 0.25, -0.22 - 0.14 * s]
+        p3d[16] = [0.20 - 0.14 * s, 0.24, -0.22 + 0.14 * s]
+        lh = np.full((21, 3), -0.035 * s, dtype=np.float32)
+        rh = np.full((21, 3), 0.035 * s, dtype=np.float32)
+        q_f = neutral_q.copy()
+        q_f[21] = np.clip(neutral_q[21] - 0.45 * s, lower[21], upper[21])
+        q_f[13] = np.clip(lower[13] + 0.6 * (upper[13] - lower[13]) * (0.5 - 0.5 * s), lower[13], upper[13])
+        q_f[31] = np.clip(lower[31] + 0.6 * (upper[31] - lower[31]) * (0.5 + 0.5 * s), lower[31], upper[31])
+        rec_v2_indep.append(
+            timestamp=t,
+            control_timestamp=t + 0.001,
+            frame_index=i,
+            pose_3d=p3d,
+            pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+            left_hand_pts=lh,
+            right_hand_pts=rh,
+            pose_conf=np.full(33, 0.95, dtype=np.float32),
+            pose_vis=np.full(33, 0.95, dtype=np.float32),
+            left_hand_score=0.92,
+            right_hand_score=0.92,
+            q_target=q_f,
+            q_filtered=q_f,
+            v_ref=np.zeros(n_j),
+            a_ref=np.zeros(n_j),
+            j_ref=np.zeros(n_j),
+            q_ctrl_cmd=q_f,
+            applied_torques_nm=np.zeros(n_j),
+            q_actual=q_f,
+            q_dot_actual=np.zeros(n_j),
+            ik_error_m=0.005,
+            occlusion_flag=False,
+        )
+    rec_v2_indep.stop()
+    indep_path = raw_dir / "ep_short_raw_hands_indep.npz"
+    rec_v2_indep.save(indep_path)
+
+    replay_and_curate_recorded_sessions_to_v2(
+        [indep_path],
+        dataset_dir=ds_out,
+        export_dir=exp_out,
+        scene_xml_path=DEFAULT_SCENE_XML,
+        max_segment_duration_s=10.0,
+    )
+    rep_3sess = analyze_dataset_readiness(
+        exp_out,
+        joint_names=joint_names,
+        lower_limits=lower,
+        upper_limits=upper,
+        seed=42,
+    )
+    sp3 = rep_3sess.split_manifest
+    assert sp3.total_unique_clusters == 3
+    assert sp3.split_feasible is True
+    assert sp3.leakage_free_verified is True
+    assert (sp3.train_raw_hand_3d_frames + sp3.val_raw_hand_3d_frames + sp3.test_raw_hand_3d_frames) == 90
 
     assert r_json.exists() and r_md.exists() and r_split.exists() and r_plot.exists()
     md_out = format_readiness_report_markdown(rep_a)
     assert "## 7. Extended Diversity Audit" in md_out
     assert "Demonstration Collection Protocol Category Coverage" in md_out
     assert "Data Quantity vs. Data Diversity & Temporal Imitation Readiness Assessment" in md_out
+    assert "Same Source-Session Lineage Groups:" in md_out
+
+
+def test_analytics_excludes_policies_and_detects_subsequence_leakage(tmp_path: Path) -> None:
+    """Verifies non-episode NPZ exclusion and contiguous sub-sequence containment clustering."""
+    from imitation.analytics import _discover_episode_files, analyze_dataset_readiness
+    from imitation.metrics import TrajectoryRecorder
+    from imitation.retargeting import UnitreeG1Retargeter
+    from imitation.sim import UnitreeG1Simulator
+
+    sim = UnitreeG1Simulator(DEFAULT_SCENE_XML, render_width=64, render_height=64)
+    ret = UnitreeG1Retargeter(sim.model)
+    joint_names = ret.joint_names
+    lower = ret.lower_limits.copy()
+    upper = ret.upper_limits.copy()
+    neutral_q = ret.neutral_controlled_q().copy()
+    n_j = len(joint_names)
+    sim.close()
+
+    # Non-episode artifacts that must be ignored by `_discover_episode_files`
+    for bad_name in (
+        "bc_policy.npz",
+        "bc_v1_policy.npz",
+        "bc_v1_multiep_policy.npz",
+        "bc_v2_temporal_policy.npz",
+        "consolidated_dataset.npz",
+        "validation_telemetry.npz",
+    ):
+        np.savez_compressed(tmp_path / bad_name, dummy=np.array([1.0]))
+
+    # Create a 60-frame parent recording and a 25-frame contiguous sub-slice with NO shared camera_metadata
+    qs = []
+    for i in range(60):
+        q = neutral_q.copy()
+        q[3] = np.clip(neutral_q[3] + 0.35 * np.sin(2.0 * np.pi * i / 30.0), lower[3], upper[3])
+        q[21] = np.clip(neutral_q[21] - 0.30 * np.cos(2.0 * np.pi * i / 25.0), lower[21], upper[21])
+        qs.append(q)
+
+    def _save_seq(ep_id: str, q_seq: list[np.ndarray]) -> Path:
+        rec = TrajectoryRecorder(joint_names=joint_names, task_label="subseq_test")
+        rec.episode_id = ep_id
+        for idx, q in enumerate(q_seq):
+            t = idx / 25.0
+            rec.append(
+                timestamp=t,
+                control_timestamp=t + 0.002,
+                frame_index=idx,
+                pose_3d=np.zeros((33, 3), dtype=np.float32),
+                pose_2d=np.full((33, 3), 0.5, dtype=np.float32),
+                pose_conf=np.full(33, 0.95, dtype=np.float32),
+                pose_vis=np.full(33, 0.95, dtype=np.float32),
+                left_hand_pts=np.zeros((21, 3), dtype=np.float32),
+                right_hand_pts=np.zeros((21, 3), dtype=np.float32),
+                left_hand_score=0.95,
+                right_hand_score=0.95,
+                q_target=q,
+                q_filtered=q,
+                v_ref=np.zeros(n_j),
+                a_ref=np.zeros(n_j),
+                j_ref=np.zeros(n_j),
+                q_ctrl_cmd=q,
+                applied_torques_nm=np.zeros(n_j),
+                q_actual=q,
+                q_dot_actual=np.zeros(n_j),
+                ik_error_m=0.005,
+                occlusion_flag=False,
+            )
+        rec.stop()
+        return rec.save(tmp_path / f"{ep_id}.npz")
+
+    _save_seq("ep_parent_full", qs)
+    _save_seq("ep_unlabeled_slice", qs[15:40])
+
+    _, discovered = _discover_episode_files(tmp_path)
+    discovered_names = sorted(p.name for p, _ in discovered)
+    assert discovered_names == ["ep_parent_full.npz", "ep_unlabeled_slice.npz"]
+
+    rep = analyze_dataset_readiness(
+        tmp_path,
+        joint_names=joint_names,
+        lower_limits=lower,
+        upper_limits=upper,
+        seed=42,
+    )
+    assert rep.inventory.total_episode_files_found == 2
+    assert rep.duplicate_analysis.unique_cluster_count == 1
+    assert len(rep.duplicate_analysis.subsequence_groups) == 1
+    assert rep.split_manifest.split_feasible is False
+    assert rep.split_manifest.leakage_free_verified is True
 
 
 def test_temporal_bc_v2_causality_boundaries_persistence_tcn_and_mujoco(tmp_path: Path) -> None:

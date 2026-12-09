@@ -38,6 +38,7 @@ import mujoco
 import numpy as np
 import scipy
 
+from imitation.analytics import extract_source_session_id
 from imitation.controller import JointPDController
 from imitation.dataset import (
     DATASET_SCHEMA_VERSION,
@@ -394,6 +395,29 @@ def load_training_episode_ids(project_root: Path) -> list[str]:
                 if isinstance(vals, list):
                     ids.update(str(v) for v in vals)
     return sorted(ids)
+
+
+def load_training_source_sessions(project_root: Path, train_ids: list[str] | None = None) -> set[str]:
+    """Extracts parent recording session IDs for all training/val episodes to catch same-session slice leakage."""
+    ep_ids = train_ids if train_ids is not None else load_training_episode_ids(project_root)
+    sessions: set[str] = set()
+    search_dirs = (
+        project_root / "outputs" / "demo_dataset_curated" / "episodes",
+        project_root / "outputs" / "demo_dataset" / "episodes",
+        project_root / "outputs",
+    )
+    for eid in ep_ids:
+        sessions.add(extract_source_session_id(eid))
+        for sdir in search_dirs:
+            cand = sdir / f"{eid}.npz"
+            if cand.exists():
+                try:
+                    d = dict(np.load(cand, allow_pickle=False))
+                    sessions.add(extract_source_session_id(eid, d, cand))
+                except Exception:
+                    pass
+                break
+    return sessions
 
 
 def _hash_recorded_observations(
@@ -1848,6 +1872,7 @@ def run_webcam_validation_suite(
     hw_sw = collect_hardware_software_info()
     train_ids = load_training_episode_ids(project_root)
     train_id_set = set(train_ids)
+    train_source_sessions = load_training_source_sessions(project_root, train_ids)
 
     ckpt_infos = {
         POLICY_NON_LEARNING_IK: _load_checkpoint_info(POLICY_NON_LEARNING_IK, None),
@@ -1875,8 +1900,23 @@ def run_webcam_validation_suite(
     hash_parity_ok = True
 
     for sess in sessions:
-        if sess.episode_id in train_id_set:
-            msg = f"Session '{sess.session_id}' (episode_id='{sess.episode_id}') appears in training/val set!"
+        sess_keys = {extract_source_session_id(sess.episode_id)}
+        if sess.episode_npz_path and Path(sess.episode_npz_path).exists():
+            try:
+                ep_d = dict(np.load(sess.episode_npz_path, allow_pickle=False))
+                sess_keys.add(extract_source_session_id(sess.episode_id, ep_d, Path(sess.episode_npz_path)))
+            except Exception:
+                pass
+        shared_sessions = sorted(sess_keys & train_source_sessions)
+
+        if sess.episode_id in train_id_set or shared_sessions:
+            if sess.episode_id in train_id_set:
+                msg = f"Session '{sess.session_id}' (episode_id='{sess.episode_id}') appears in training/val set!"
+            else:
+                msg = (
+                    f"Session '{sess.session_id}' (episode_id='{sess.episode_id}') shares source recording session "
+                    f"{shared_sessions} with training/val episodes (same-session slice leakage)!"
+                )
             leakage_details.append(msg)
             if not allow_training_episodes:
                 failed_or_incomplete.append(
