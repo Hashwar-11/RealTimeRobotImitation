@@ -67,8 +67,15 @@ from imitation.webcam_validation import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SCENE_XML = PROJECT_ROOT / "assets" / "unitree_g1" / "scene_with_revo_hands.xml"
-DEFAULT_POSE_MODEL = PROJECT_ROOT / "assets" / "models" / "pose_landmarker_full.task"
+DEFAULT_POSE_MODEL_LITE = PROJECT_ROOT / "assets" / "models" / "pose_landmarker_lite.task"
+DEFAULT_POSE_MODEL_FULL = PROJECT_ROOT / "assets" / "models" / "pose_landmarker_full.task"
+DEFAULT_POSE_MODEL = DEFAULT_POSE_MODEL_LITE if DEFAULT_POSE_MODEL_LITE.exists() else DEFAULT_POSE_MODEL_FULL
 DEFAULT_HAND_MODEL = PROJECT_ROOT / "assets" / "models" / "hand_landmarker.task"
+
+
+def should_render_visuals(headless: bool, output_video: Path | None) -> bool:
+    """Returns True only when a live display window or video export actually requires rendered frames."""
+    return (not bool(headless)) or (output_video is not None)
 
 
 class _LatestCameraReader:
@@ -165,6 +172,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="Run hand landmark detection every Nth frame (default: 2).",
+    )
+    parser.add_argument(
+        "--no-async-hands",
+        action="store_true",
+        help="Disable asynchronous HandLandmarker worker on live camera streams.",
     )
     parser.add_argument(
         "--no-mirror-robot",
@@ -858,6 +870,7 @@ def main(argv: list[str] | None = None) -> int:
             args.hand_model,
             enable_hands=not args.no_hands,
             hand_stride=args.hand_stride,
+            async_hands=(is_live_stream and not args.no_async_hands),
         )
 
     recorder: TrajectoryRecorder | None = (
@@ -1030,7 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             t_ctrl = time.perf_counter()
 
-            # Stage 4: MuJoCo Execution, Collision Check, and Render
+            # Stage 4: MuJoCo Execution, Collision Check, and Optional Render
             force_tel = sim.apply_controlled_joints(
                 retargeter.qpos_indices,
                 ctrl_res.q_actual,
@@ -1043,9 +1056,12 @@ def main(argv: list[str] | None = None) -> int:
                 left_grip_ratio=retarget_res.left_grip_ratio,
                 right_grip_ratio=retarget_res.right_grip_ratio,
             )
-            robot_bgr = sim.render_bgr()
-            if show_ego_pip and (frame_idx % 3 == 0 or cached_stereo_ego is None):
-                cached_stereo_ego = sim.render_binocular_ego_bgr()
+            needs_render = should_render_visuals(args.headless, args.output_video)
+            robot_bgr: np.ndarray | None = None
+            if needs_render:
+                robot_bgr = sim.render_bgr()
+                if show_ego_pip and (frame_idx % 3 == 0 or cached_stereo_ego is None):
+                    cached_stereo_ego = sim.render_binocular_ego_bgr()
             t_sim = time.perf_counter()
 
             mean_conf = (
@@ -1144,81 +1160,82 @@ def main(argv: list[str] | None = None) -> int:
                     f"TS:MONOTONIC | [r]Stop&Validate [p]Pause [x]Reject&Retry"
                 )
 
-            human_vis = draw_skeleton_overlay(frame_bgr, obs)
-            composed = compose_side_by_side(
-                human_vis,
-                robot_bgr,
-                frame_metrics,
-                camera_preset=sim.camera_preset_name,
-                mirror_robot=retargeter.mirror_robot,
-                recording=is_recording,
-                stereo_ego_bgr=cached_stereo_ego if show_ego_pip else None,
-                recording_feedback_banner=recording_feedback_banner,
-            )
+            if needs_render and robot_bgr is not None:
+                human_vis = draw_skeleton_overlay(frame_bgr, obs)
+                composed = compose_side_by_side(
+                    human_vis,
+                    robot_bgr,
+                    frame_metrics,
+                    camera_preset=sim.camera_preset_name,
+                    mirror_robot=retargeter.mirror_robot,
+                    recording=is_recording,
+                    stereo_ego_bgr=cached_stereo_ego if show_ego_pip else None,
+                    recording_feedback_banner=recording_feedback_banner,
+                )
 
-            if args.output_video is not None:
-                if video_writer is None:
-                    args.output_video.parent.mkdir(parents=True, exist_ok=True)
-                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                    h_out, w_out = composed.shape[:2]
-                    video_writer = cv2.VideoWriter(str(args.output_video), fourcc, 30.0, (w_out, h_out))
-                video_writer.write(composed)
+                if args.output_video is not None:
+                    if video_writer is None:
+                        args.output_video.parent.mkdir(parents=True, exist_ok=True)
+                        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                        h_out, w_out = composed.shape[:2]
+                        video_writer = cv2.VideoWriter(str(args.output_video), fourcc, 30.0, (w_out, h_out))
+                    video_writer.write(composed)
 
-            if not args.headless:
-                cv2.imshow(window_name, composed)
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):
-                    break
-                elif key == ord("c"):
-                    sim.cycle_camera()
-                elif key == ord("m"):
-                    retargeter.mirror_robot = not retargeter.mirror_robot
-                elif key == ord("e"):
-                    show_ego_pip = not show_ego_pip
-                elif key == ord("r"):
-                    if not is_recording:
-                        recorder = TrajectoryRecorder(
-                            joint_names=retargeter.joint_names,
-                            task_label=args.task_label,
-                        )
-                        recorder.start(task_label=args.task_label)
-                        is_recording = True
-                        recording_feedback_banner = f"[REC STARTED] Task={args.task_label} | Press [r] to stop & validate or [x] to discard."
-                    else:
-                        is_recording = False
-                        if recorder is not None and len(recorder.timestamps) > 0:
-                            recorder.stop()
-                            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                            out_path = args.save_trajectory or (PROJECT_ROOT / "outputs" / f"trajectory_{stamp}.npz")
-                            saved = recorder.save(out_path, allow_overwrite=True)
-                            v_rep = EpisodeValidator(expected_joint_names=retargeter.joint_names).validate(saved)
-                            q_rep = DemonstrationQualityAssessor().assess(saved, validation_report=v_rep)
-                            d_saved = dict(np.load(saved, allow_pickle=False))
-                            m_chars = compute_episode_motion_characteristics(d_saved)
-                            c_list = evaluate_collection_checklist(d_saved, v_rep, q_rep, motion_chars=m_chars)
-                            recording_feedback_banner = (
-                                f"[EPISODE PREVIEW: {q_rep.classification.upper()} ({q_rep.overall_score:.1f}/100)] "
-                                f"{v_rep.num_frames}f ({v_rep.duration_s:.1f}s) | Spd:{m_chars.measured_speed_tier} | "
-                                f"Cats:{len(c_list.verified_categories)} | Rec:{c_list.operator_recommendation.upper()}"
+                if not args.headless:
+                    cv2.imshow(window_name, composed)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
+                        break
+                    elif key == ord("c"):
+                        sim.cycle_camera()
+                    elif key == ord("m"):
+                        retargeter.mirror_robot = not retargeter.mirror_robot
+                    elif key == ord("e"):
+                        show_ego_pip = not show_ego_pip
+                    elif key == ord("r"):
+                        if not is_recording:
+                            recorder = TrajectoryRecorder(
+                                joint_names=retargeter.joint_names,
+                                task_label=args.task_label,
                             )
-                            print(f"[Saved trajectory] {saved} ({len(recorder.timestamps)} frames) | {recording_feedback_banner}")
-                            if args.dataset_dir is not None:
-                                ds_mgr = DemonstrationDatasetManager(args.dataset_dir, expected_joint_names=retargeter.joint_names)
-                                ep_m = ds_mgr.register_episode(saved, allow_overwrite=True)
-                                print(f"[Registered in Dataset] {ep_m.episode_id} -> {args.dataset_dir}")
-                elif key == ord("p") and recorder is not None:
-                    if recorder.status == "recording":
-                        recorder.pause()
-                        recording_feedback_banner = "[RECORDING PAUSED] Press [p] to resume or [x] to discard."
-                        print("[Recording Paused]")
-                    elif recorder.status == "paused":
-                        recorder.resume()
-                        print("[Recording Resumed]")
-                elif key == ord("x") and recorder is not None:
-                    recorder.discard()
-                    is_recording = False
-                    recording_feedback_banner = "[RECORDING DISCARDED - RETRY] Press [r] to start a new demonstration."
-                    print("[Recording Discarded]")
+                            recorder.start(task_label=args.task_label)
+                            is_recording = True
+                            recording_feedback_banner = f"[REC STARTED] Task={args.task_label} | Press [r] to stop & validate or [x] to discard."
+                        else:
+                            is_recording = False
+                            if recorder is not None and len(recorder.timestamps) > 0:
+                                recorder.stop()
+                                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                                out_path = args.save_trajectory or (PROJECT_ROOT / "outputs" / f"trajectory_{stamp}.npz")
+                                saved = recorder.save(out_path, allow_overwrite=True)
+                                v_rep = EpisodeValidator(expected_joint_names=retargeter.joint_names).validate(saved)
+                                q_rep = DemonstrationQualityAssessor().assess(saved, validation_report=v_rep)
+                                d_saved = dict(np.load(saved, allow_pickle=False))
+                                m_chars = compute_episode_motion_characteristics(d_saved)
+                                c_list = evaluate_collection_checklist(d_saved, v_rep, q_rep, motion_chars=m_chars)
+                                recording_feedback_banner = (
+                                    f"[EPISODE PREVIEW: {q_rep.classification.upper()} ({q_rep.overall_score:.1f}/100)] "
+                                    f"{v_rep.num_frames}f ({v_rep.duration_s:.1f}s) | Spd:{m_chars.measured_speed_tier} | "
+                                    f"Cats:{len(c_list.verified_categories)} | Rec:{c_list.operator_recommendation.upper()}"
+                                )
+                                print(f"[Saved trajectory] {saved} ({len(recorder.timestamps)} frames) | {recording_feedback_banner}")
+                                if args.dataset_dir is not None:
+                                    ds_mgr = DemonstrationDatasetManager(args.dataset_dir, expected_joint_names=retargeter.joint_names)
+                                    ep_m = ds_mgr.register_episode(saved, allow_overwrite=True)
+                                    print(f"[Registered in Dataset] {ep_m.episode_id} -> {args.dataset_dir}")
+                    elif key == ord("p") and recorder is not None:
+                        if recorder.status == "recording":
+                            recorder.pause()
+                            recording_feedback_banner = "[RECORDING PAUSED] Press [p] to resume or [x] to discard."
+                            print("[Recording Paused]")
+                        elif recorder.status == "paused":
+                            recorder.resume()
+                            print("[Recording Resumed]")
+                    elif key == ord("x") and recorder is not None:
+                        recorder.discard()
+                        is_recording = False
+                        recording_feedback_banner = "[RECORDING DISCARDED - RETRY] Press [r] to start a new demonstration."
+                        print("[Recording Discarded]")
 
             frame_idx += 1
     finally:

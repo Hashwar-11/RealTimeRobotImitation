@@ -28,7 +28,9 @@ import math
 import os
 from pathlib import Path
 import platform
+import queue
 import sys
+import threading
 import time
 from typing import Any
 
@@ -448,6 +450,120 @@ def _hash_recorded_observations(
     return h.hexdigest()
 
 
+class AsyncVideoWriter:
+    """Lossless background-thread MP4 writer preserving exact frame capture order without blocking inference."""
+
+    def __init__(self, path: Path, fps: float = 30.0, fourcc_str: str = "mp4v") -> None:
+        self.path = Path(path)
+        self.fps = float(fps)
+        self.fourcc_str = str(fourcc_str)
+        self._queue: queue.Queue[np.ndarray | None] = queue.Queue()
+        self._writer: cv2.VideoWriter | None = None
+        self._opened = False
+        self._closed = False
+        self.enqueued_frames = 0
+        self.written_frames = 0
+        self.error: str | None = None
+        self._thread = threading.Thread(target=self._run, name="async_video_writer", daemon=True)
+        self._thread.start()
+
+    @property
+    def is_opened(self) -> bool:
+        return self._opened
+
+    def write(self, frame_bgr: np.ndarray) -> None:
+        """Enqueues a frame copy for ordered background encoding; never silently drops frames."""
+        if self._closed:
+            raise RuntimeError("Cannot write to a closed AsyncVideoWriter.")
+        self._queue.put(frame_bgr.copy())
+        self.enqueued_frames += 1
+
+    def _run(self) -> None:
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    self._queue.task_done()
+                    break
+                if self._writer is None:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    h, w = item.shape[:2]
+                    fourcc = cv2.VideoWriter_fourcc(*self.fourcc_str)
+                    self._writer = cv2.VideoWriter(str(self.path), fourcc, self.fps, (w, h))
+                    self._opened = bool(self._writer.isOpened())
+                if self._writer is not None and self._writer.isOpened():
+                    self._writer.write(item)
+                    self.written_frames += 1
+                self._queue.task_done()
+        except Exception as exc:  # noqa: BLE001
+            self.error = str(exc)
+        finally:
+            if self._writer is not None:
+                self._writer.release()
+                self._writer = None
+
+    def close(self, timeout_s: float = 15.0) -> None:
+        """Flushes all queued frames in order and joins the background writer thread."""
+        if self._closed:
+            return
+        self._closed = True
+        self._queue.put(None)
+        self._thread.join(timeout=timeout_s)
+
+
+class _LiveLatestCameraReader:
+    """Continuously drains a live webcam/IP stream so inference always reads the freshest frame with its capture time."""
+
+    def __init__(self, cap: cv2.VideoCapture) -> None:
+        self._cap = cap
+        self._lock = threading.Lock()
+        self._new_frame_event = threading.Event()
+        self._frame: np.ndarray | None = None
+        self._timestamp: float = time.perf_counter()
+        self._ok = False
+        self._stopped = False
+
+        ok, frame = self._cap.read()
+        if ok:
+            self._ok = True
+            self._frame = frame
+            self._timestamp = time.perf_counter()
+            self._new_frame_event.set()
+
+        self._thread = threading.Thread(target=self._loop, name="webcam_val_reader", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stopped:
+            ok, frame = self._cap.read()
+            now = time.perf_counter()
+            with self._lock:
+                self._ok = ok
+                if ok:
+                    self._frame = frame
+                    self._timestamp = now
+                    self._new_frame_event.set()
+            if not ok:
+                self._new_frame_event.set()
+                break
+
+    def read(self, timeout: float = 0.25) -> tuple[bool, np.ndarray | None, float]:
+        self._new_frame_event.wait(timeout=timeout)
+        with self._lock:
+            self._new_frame_event.clear()
+            return (
+                self._ok,
+                (None if self._frame is None else self._frame.copy()),
+                self._timestamp,
+            )
+
+    def release(self) -> None:
+        self._stopped = True
+        self._new_frame_event.set()
+        self._thread.join(timeout=0.5)
+        self._cap.release()
+
+
 class WebcamValidationRecorder:
     """Synchronized real-world webcam validation recorder preserving Schema v2.0.
 
@@ -504,7 +620,7 @@ class WebcamValidationRecorder:
         )
 
         self._raw_video_path = self.session_dir / "webcam_raw.mp4"
-        self._video_writer: cv2.VideoWriter | None = None
+        self._async_video_writer: AsyncVideoWriter | None = None
         self._has_raw_video = False
 
         # Synchronized validation telemetry buffers
@@ -577,13 +693,9 @@ class WebcamValidationRecorder:
     ) -> None:
         """Records one synchronized frame across raw video, Schema v2.0 episode, and validation telemetry."""
         if raw_frame_bgr is not None:
-            if self._video_writer is None:
-                h, w = raw_frame_bgr.shape[:2]
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                self._video_writer = cv2.VideoWriter(str(self._raw_video_path), fourcc, self.video_fps, (w, h))
-                self._has_raw_video = bool(self._video_writer.isOpened())
-            if self._video_writer is not None and self._video_writer.isOpened():
-                self._video_writer.write(raw_frame_bgr)
+            if self._async_video_writer is None:
+                self._async_video_writer = AsyncVideoWriter(self._raw_video_path, fps=self.video_fps)
+            self._async_video_writer.write(raw_frame_bgr)
 
         lh_pts = obs.left_hand.landmarks_3d if obs.left_hand is not None else None
         rh_pts = obs.right_hand.landmarks_3d if obs.right_hand is not None else None
@@ -667,16 +779,32 @@ class WebcamValidationRecorder:
         upper_limits: np.ndarray | None = None,
     ) -> WebcamValidationSessionMetadata:
         """Flushes video, saves Schema v2.0 `.npz` + validation telemetry + `session_meta.json`."""
-        if self._video_writer is not None:
-            self._video_writer.release()
-            self._video_writer = None
+        video_sync_error = ""
+        if self._async_video_writer is not None:
+            self._async_video_writer.close()
+            self._has_raw_video = bool(
+                self._async_video_writer.is_opened and self._async_video_writer.written_frames > 0
+            )
+            if self._async_video_writer.error:
+                video_sync_error = f"Async video writer error: {self._async_video_writer.error}"
+            elif (
+                self._async_video_writer.is_opened
+                and self._async_video_writer.written_frames != self._async_video_writer.enqueued_frames
+            ):
+                video_sync_error = (
+                    f"Video frame count mismatch: written={self._async_video_writer.written_frames} "
+                    f"!= enqueued={self._async_video_writer.enqueued_frames}"
+                )
+            self._async_video_writer = None
 
         n_frames = len(self._timestamps)
         actual_duration = (self._timestamps[-1] - self._timestamps[0]) if n_frames >= 2 else 0.0
 
         # Automatically mark incomplete if target duration was specified and < 80% reached
         status = trial_status
-        reason = failure_reason
+        reason = failure_reason or video_sync_error
+        if video_sync_error and status == "completed":
+            status = "failed"
         if status == "completed" and n_frames < 5:
             status = "failed"
             reason = reason or f"Too few frames captured ({n_frames} < 5)."
@@ -844,12 +972,23 @@ def record_webcam_validation_session(
         )
 
     is_live = isinstance(camera_source, int) or str(camera_source).startswith(("http://", "https://", "rtsp://", "/dev/video"))
-    if is_live and isinstance(camera_source, int):
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    live_reader: _LiveLatestCameraReader | None = None
+    if is_live:
+        if isinstance(camera_source, int):
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            cap.set(cv2.CAP_PROP_FPS, 30)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        live_reader = _LiveLatestCameraReader(cap)
 
-    tracker = PoseHandTracker(pose_model_path, hand_model_path, enable_hands=True, hand_stride=hand_stride)
+    tracker = PoseHandTracker(
+        pose_model_path,
+        hand_model_path,
+        enable_hands=True,
+        hand_stride=hand_stride,
+        async_hands=is_live,
+    )
     t_start = time.perf_counter()
     prev_ts = -1e-3
     frame_idx = 0
@@ -859,15 +998,20 @@ def record_webcam_validation_session(
     try:
         while True:
             t0 = time.perf_counter()
-            ok, raw_frame = cap.read()
-            t_cap = time.perf_counter()
+            if live_reader is not None:
+                ok, raw_frame, cap_time = live_reader.read()
+                t_cap = time.perf_counter()
+                cap_wall = cap_time - t_start
+            else:
+                ok, raw_frame = cap.read()
+                t_cap = time.perf_counter()
+                cap_wall = t_cap - t_start
             if not ok or raw_frame is None:
                 if is_live and frame_idx == 0:
                     trial_status = "failed"
                     failure_reason = "Camera returned empty first frame."
                 break
 
-            cap_wall = t_cap - t_start
             timestamp = max(cap_wall, prev_ts + 1e-3)
             prev_ts = timestamp
             mirrored = is_live and mirror_robot
@@ -1016,7 +1160,10 @@ def record_webcam_validation_session(
         trial_status = "failed"
         failure_reason = f"Runtime exception during capture: {exc}"
     finally:
-        cap.release()
+        if live_reader is not None:
+            live_reader.release()
+        else:
+            cap.release()
         tracker.close()
         sim.close()
         if not headless:

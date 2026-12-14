@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
 import numpy as np
 import cv2
 import mediapipe as mp
@@ -81,7 +83,18 @@ class HandObservation:
     timestamp: float = 0.0
     tracking_valid: bool = True
     uncertainty_m: np.ndarray = field(default_factory=lambda: np.full(21, 0.015, dtype=np.float64))
-    is_held: bool = False  # True when held during interleaved hand_stride frames
+    is_held: bool = False  # True when held during interleaved hand_stride frames or brief occlusion
+    is_fresh: bool = True  # Strictly True only for freshly observed (non-held) detections
+    landmark_confidence: np.ndarray = field(default_factory=lambda: np.ones(21, dtype=np.float64))
+    landmark_valid_mask: np.ndarray = field(default_factory=lambda: np.ones(21, dtype=bool))
+    is_occluded: bool = False  # True when hands overlap or landmarks are severely degraded
+    overlap_iou: float = 0.0  # 2D bounding-box IoU with the other hand
+    identity_confidence: float = 1.0  # Confidence in left/right identity assignment in [0, 1]
+    identity_ambiguous: bool = False  # True when left/right evidence was ambiguous
+    palm_basis: np.ndarray | None = None  # (3, 3) orthonormal palm frame [x_fwd, y_lat, z_normal]
+    palm_orientation_jump_rad: float = 0.0  # Geodesic palm rotation jump vs previous frame (rad)
+    finger_angle_jump_rad: float = 0.0  # Peak finger bend-angle discontinuity vs previous frame (rad)
+    hold_age_s: float = 0.0  # Seconds elapsed since last fresh observation (0.0 when fresh)
 
 
 @dataclass
@@ -100,12 +113,431 @@ class PerceptionResult:
     pose_confidence: np.ndarray | None = None  # (33,) raw presence*visibility confidence
     pose_uncertainty_m: np.ndarray | None = None  # (33,) estimated 1-sigma 3D uncertainty in meters
     outlier_rejected_joints: list[int] = field(default_factory=list)
+    hands_overlapping: bool = False
+    hand_overlap_iou: float = 0.0
+    hand_identity_ambiguous: bool = False
+    hand_identity_switch_event: bool = False
+    ambiguous_hand_count: int = 0
+    left_hand_recovery_time_s: float = 0.0
+    right_hand_recovery_time_s: float = 0.0
+
+
+# Finger kinematic chains (MCP, PIP, DIP, TIP) for geometric validation & discontinuity checks
+_FINGER_CHAINS: tuple[tuple[int, int, int, int], ...] = (
+    (THUMB_CMC, THUMB_MCP, THUMB_IP, THUMB_TIP),
+    (INDEX_MCP, INDEX_PIP, INDEX_DIP, INDEX_TIP),
+    (MIDDLE_MCP, MIDDLE_PIP, MIDDLE_DIP, MIDDLE_TIP),
+    (RING_MCP, RING_PIP, RING_DIP, RING_TIP),
+    (PINKY_MCP, PINKY_PIP, PINKY_DIP, PINKY_TIP),
+)
+
+
+def _hand_bbox_2d(pts_2d: np.ndarray) -> tuple[float, float, float, float]:
+    """Returns `(xmin, ymin, xmax, ymax)` in normalized image coordinates."""
+    xy = np.asarray(pts_2d[:, :2], dtype=np.float64)
+    return (
+        float(np.min(xy[:, 0])),
+        float(np.min(xy[:, 1])),
+        float(np.max(xy[:, 0])),
+        float(np.max(xy[:, 1])),
+    )
+
+
+def _bbox_iou(box_a: tuple[float, float, float, float], box_b: tuple[float, float, float, float]) -> float:
+    """Computes 2D Intersection-over-Union in [0, 1] between two axis-aligned boxes."""
+    ix1 = max(box_a[0], box_b[0])
+    iy1 = max(box_a[1], box_b[1])
+    ix2 = min(box_a[2], box_b[2])
+    iy2 = min(box_a[3], box_b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, box_a[2] - box_a[0]) * max(0.0, box_a[3] - box_a[1])
+    area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
+    denom = area_a + area_b - inter
+    return float(inter / max(denom, 1e-9))
+
+
+def compute_palm_basis_3d(pts_3d: np.ndarray, side: str) -> tuple[np.ndarray | None, float]:
+    """Computes a right-handed orthonormal palm basis `[x_fwd, y_lat, z_normal]` and palm width (m).
+
+    Returns `(None, palm_width)` if the palm geometry is degenerate/collapsed.
+    """
+    pts = np.asarray(pts_3d, dtype=np.float64)
+    if pts.shape != (21, 3) or not np.all(np.isfinite(pts)):
+        return None, 0.0
+
+    fwd_raw = 0.5 * (pts[INDEX_MCP] + pts[RING_MCP]) - pts[HAND_WRIST]
+    lat_raw = pts[INDEX_MCP] - pts[PINKY_MCP]
+    palm_len = float(np.linalg.norm(fwd_raw))
+    palm_width = float(np.linalg.norm(lat_raw))
+    if palm_len < 0.015 or palm_width < 0.015:
+        return None, palm_width
+
+    x_fwd = fwd_raw / palm_len
+    y_lat_unit = lat_raw / palm_width
+    z_raw = np.cross(x_fwd, y_lat_unit)
+    z_norm = float(np.linalg.norm(z_raw))
+    if z_norm < 1e-4:
+        return None, palm_width
+
+    z_normal = z_raw / z_norm
+    if side == "right":
+        z_normal = -z_normal
+    y_ortho = np.cross(z_normal, x_fwd)
+    y_ortho_norm = float(np.linalg.norm(y_ortho))
+    if y_ortho_norm < 1e-4:
+        return None, palm_width
+    y_ortho = y_ortho / y_ortho_norm
+    return np.column_stack([x_fwd, y_ortho, z_normal]), palm_width
+
+
+def _rotation_angle_rad(r_a: np.ndarray, r_b: np.ndarray) -> float:
+    """Computes geodesic rotation angle in [0, pi] between two 3x3 orthonormal bases."""
+    tr = float(np.trace(r_a.T @ r_b))
+    cos_theta = float(np.clip(0.5 * (tr - 1.0), -1.0, 1.0))
+    return float(np.arccos(cos_theta))
+
+
+def compute_finger_bend_angles_3d(pts_3d: np.ndarray) -> np.ndarray:
+    """Computes representative bend angle (rad) for each of the 5 fingers `[thumb..pinky]`."""
+    pts = np.asarray(pts_3d, dtype=np.float64)
+    angles = np.zeros(5, dtype=np.float64)
+    for f_idx, (a_i, b_i, c_i, d_i) in enumerate(_FINGER_CHAINS):
+        v0 = pts[b_i] - pts[a_i]
+        v1 = pts[c_i] - pts[b_i]
+        v2 = pts[d_i] - pts[c_i]
+        n0, n1, n2 = float(np.linalg.norm(v0)), float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+        if n0 < 1e-5 or n1 < 1e-5 or n2 < 1e-5:
+            continue
+        c1 = float(np.clip(np.dot(v0 / n0, v1 / n1), -1.0, 1.0))
+        c2 = float(np.clip(np.dot(v1 / n1, v2 / n2), -1.0, 1.0))
+        angles[f_idx] = 0.5 * (float(np.arccos(c1)) + float(np.arccos(c2)))
+    return angles
+
+
+def assess_hand_landmark_confidence(
+    pts_2d: np.ndarray,
+    pts_3d: np.ndarray,
+    base_score: float,
+    *,
+    raw_landmark_conf: np.ndarray | None = None,
+    overlap_iou: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Computes per-landmark confidence `(21,)`, boolean validity mask `(21,)`, and collapse flag.
+
+    Never fabricates landmarks: only scores genuine observed coordinates using finite checks,
+    2D image-border margins, anatomical palm/phalanx plausibility, and overlap occlusion discount.
+    """
+    p2 = np.asarray(pts_2d, dtype=np.float64)
+    p3 = np.asarray(pts_3d, dtype=np.float64)
+    finite_mask = np.all(np.isfinite(p2), axis=-1) & np.all(np.isfinite(p3), axis=-1)
+    if not np.all(finite_mask):
+        conf = np.where(finite_mask, float(np.clip(base_score, 0.0, 1.0)), 0.0)
+        return conf, finite_mask & (conf >= 0.35), True
+
+    if raw_landmark_conf is not None and len(raw_landmark_conf) == 21:
+        lm_base = np.clip(np.asarray(raw_landmark_conf, dtype=np.float64), 0.0, 1.0)
+    else:
+        lm_base = np.ones(21, dtype=np.float64)
+
+    # Smooth 2D border margin penalty
+    mx = np.minimum(np.clip(p2[:, 0] / 0.04, 0.0, 1.0), np.clip((1.0 - p2[:, 0]) / 0.04, 0.0, 1.0))
+    my = np.minimum(np.clip(p2[:, 1] / 0.04, 0.0, 1.0), np.clip((1.0 - p2[:, 1]) / 0.04, 0.0, 1.0))
+    border_w = 0.25 + 0.75 * np.minimum(mx, my)
+
+    # Anatomical palm plausibility check
+    palm_w = float(np.linalg.norm(p3[INDEX_MCP] - p3[PINKY_MCP]))
+    palm_l = float(np.linalg.norm(p3[MIDDLE_MCP] - p3[HAND_WRIST]))
+    is_collapsed = bool(palm_w < 0.018 or palm_l < 0.018 or palm_w > 0.32 or palm_l > 0.35)
+
+    geom_w = np.ones(21, dtype=np.float64)
+    if is_collapsed:
+        geom_w[:] = 0.20
+    else:
+        # Check per-finger phalanx plausibility (discount collapsed/exploded segments)
+        for a_i, b_i, c_i, d_i in _FINGER_CHAINS:
+            for u, v in ((a_i, b_i), (b_i, c_i), (c_i, d_i)):
+                seg_len = float(np.linalg.norm(p3[v] - p3[u]))
+                if seg_len < 0.0025 or seg_len > 0.16:
+                    geom_w[v] = min(geom_w[v], 0.30)
+
+    overlap_discount = 1.0 - 0.55 * float(np.clip(overlap_iou, 0.0, 1.0))
+    score_w = float(np.clip(base_score, 0.0, 1.0))
+    conf = np.clip(score_w * lm_base * border_w * geom_w * overlap_discount, 0.0, 1.0)
+    valid_mask = finite_mask & (conf >= 0.35) & (not is_collapsed)
+    return conf, valid_mask, is_collapsed
+
+
+@dataclass
+class _RawHandCandidate:
+    """Single MediaPipe HandLandmarker detection prior to left/right identity resolution."""
+
+    raw_label: str
+    score: float
+    pts_2d: np.ndarray
+    pts_3d: np.ndarray
+    raw_landmark_conf: np.ndarray
+    bbox_2d: tuple[float, float, float, float]
+    wrist_xy: np.ndarray
+    centroid_xy: np.ndarray
+
+
+@dataclass
+class _IdentityAssignmentResult:
+    """Output of joint temporal + pose + handedness identity assignment."""
+
+    left_cand: _RawHandCandidate | None = None
+    right_cand: _RawHandCandidate | None = None
+    left_identity_conf: float = 0.0
+    right_identity_conf: float = 0.0
+    hands_overlapping: bool = False
+    overlap_iou: float = 0.0
+    identity_ambiguous: bool = False
+    ambiguous_count: int = 0
+    identity_switch_event: bool = False
+
+
+class _HandIdentityTracker:
+    """Persistent left/right hand identity tracker using temporal continuity, pose wrists, and handedness.
+
+    Resolves 1 or 2 detected hands jointly (never assigning two detections to the same side),
+    discounts unreliable MediaPipe handedness during hand-to-hand overlap, and explicitly detects
+    ambiguous identity rather than forcing an unsupported left/right label.
+    """
+
+    MAX_TRACK_AGE_S = 0.60
+    OVERLAP_IOU_THRESHOLD = 0.12
+    OVERLAP_WRIST_DIST_THRESHOLD = 0.085
+    AMBIGUITY_MARGIN = 0.055
+
+    def __init__(self) -> None:
+        self._tracks: dict[str, dict[str, object]] = {}
+
+    def reset(self) -> None:
+        self._tracks.clear()
+
+    def _predict_track_xy(self, side: str, t_sec: float) -> tuple[np.ndarray | None, float]:
+        tr = self._tracks.get(side)
+        if tr is None:
+            return None, 0.0
+        age = max(0.0, float(t_sec) - float(tr["t"]))
+        if age > self.MAX_TRACK_AGE_S:
+            return None, 0.0
+        pos = np.asarray(tr["xy"], dtype=np.float64)
+        vel = np.asarray(tr["vel"], dtype=np.float64)
+        # Keep velocity extrapolation short & damped so approaching tracks never overshoot past each other during overlap
+        pred = pos + np.clip(vel * min(age, 0.035) * 0.45, -0.025, 0.025)
+        freshness = float(np.clip(1.0 - age / self.MAX_TRACK_AGE_S, 0.15, 1.0))
+        return pred, freshness
+
+    def _update_track(self, side: str, xy: np.ndarray, t_sec: float) -> None:
+        prev = self._tracks.get(side)
+        vel = np.zeros(2, dtype=np.float64)
+        if prev is not None:
+            dt = float(t_sec) - float(prev["t"])
+            if 1e-3 <= dt <= 0.35:
+                inst_vel = (xy - np.asarray(prev["xy"], dtype=np.float64)) / dt
+                vel = 0.65 * np.asarray(prev["vel"], dtype=np.float64) + 0.35 * np.clip(inst_vel, -2.0, 2.0)
+        self._tracks[side] = {"xy": xy.copy(), "vel": vel, "t": float(t_sec)}
+
+    @staticmethod
+    def _mp_expected_side(raw_label: str, mirrored: bool) -> str:
+        lbl = raw_label.lower()
+        if mirrored:
+            return "right" if lbl == "left" else "left"
+        return lbl
+
+    def _candidate_side_cost(
+        self,
+        cand: _RawHandCandidate,
+        side: str,
+        *,
+        t_sec: float,
+        pose_2d: np.ndarray | None,
+        pose_vis: np.ndarray | None,
+        mirrored: bool,
+        hands_overlapping: bool,
+    ) -> float:
+        cost = 0.0
+
+        # 1. Temporal track continuity (strongest cue during overlap)
+        pred_xy, freshness = self._predict_track_xy(side, t_sec)
+        if pred_xy is not None:
+            d_track = float(np.linalg.norm(cand.wrist_xy - pred_xy))
+            cost += (1.15 if hands_overlapping else 0.90) * freshness * min(d_track, 0.60)
+        else:
+            # Small prior penalty for assigning to an untracked side when the other side is tracked
+            other_side = "right" if side == "left" else "left"
+            other_pred, other_fresh = self._predict_track_xy(other_side, t_sec)
+            if other_pred is not None:
+                cost += 0.12 * other_fresh
+
+        # 2. Pose-wrist proximity when wrists are visible and separated
+        if (
+            pose_2d is not None
+            and pose_vis is not None
+            and float(pose_vis[LEFT_WRIST]) >= 0.35
+            and float(pose_vis[RIGHT_WRIST]) >= 0.35
+        ):
+            l_w = pose_2d[LEFT_WRIST, :2]
+            r_w = pose_2d[RIGHT_WRIST, :2]
+            wrist_sep = float(np.linalg.norm(l_w - r_w))
+            if wrist_sep > 0.04:
+                target_w = l_w if side == "left" else r_w
+                d_pose = float(np.linalg.norm(cand.wrist_xy - target_w))
+                pose_w = 0.85 * float(np.clip((wrist_sep - 0.04) / 0.12, 0.25, 1.0))
+                cost += pose_w * min(d_pose, 0.60)
+
+        # 3. MediaPipe handedness classifier (heavily discounted during overlap)
+        mp_side = self._mp_expected_side(cand.raw_label, mirrored)
+        mp_weight = (0.08 if hands_overlapping else 0.26) * float(np.clip(cand.score, 0.0, 1.0))
+        if mp_side != side:
+            cost += mp_weight
+
+        return cost
+
+    def assign(
+        self,
+        candidates: list[_RawHandCandidate],
+        pose_2d: np.ndarray | None,
+        pose_vis: np.ndarray | None,
+        t_sec: float,
+        mirrored: bool,
+    ) -> _IdentityAssignmentResult:
+        res = _IdentityAssignmentResult()
+        if not candidates:
+            return res
+
+        # Keep top-2 highest-scoring detections if more than 2 ever arrive
+        cands = sorted(candidates, key=lambda c: c.score, reverse=True)[:2]
+
+        if len(cands) == 2:
+            iou = _bbox_iou(cands[0].bbox_2d, cands[1].bbox_2d)
+            w_dist = float(np.linalg.norm(cands[0].wrist_xy - cands[1].wrist_xy))
+            res.overlap_iou = iou
+            res.hands_overlapping = bool(
+                iou >= self.OVERLAP_IOU_THRESHOLD or w_dist <= self.OVERLAP_WRIST_DIST_THRESHOLD
+            )
+
+            c0_l = self._candidate_side_cost(
+                cands[0], "left", t_sec=t_sec, pose_2d=pose_2d, pose_vis=pose_vis,
+                mirrored=mirrored, hands_overlapping=res.hands_overlapping,
+            )
+            c0_r = self._candidate_side_cost(
+                cands[0], "right", t_sec=t_sec, pose_2d=pose_2d, pose_vis=pose_vis,
+                mirrored=mirrored, hands_overlapping=res.hands_overlapping,
+            )
+            c1_l = self._candidate_side_cost(
+                cands[1], "left", t_sec=t_sec, pose_2d=pose_2d, pose_vis=pose_vis,
+                mirrored=mirrored, hands_overlapping=res.hands_overlapping,
+            )
+            c1_r = self._candidate_side_cost(
+                cands[1], "right", t_sec=t_sec, pose_2d=pose_2d, pose_vis=pose_vis,
+                mirrored=mirrored, hands_overlapping=res.hands_overlapping,
+            )
+
+            cost_lr = c0_l + c1_r
+            cost_rl = c0_r + c1_l
+            margin = abs(cost_lr - cost_rl)
+
+            if margin < self.AMBIGUITY_MARGIN:
+                # Evidence is genuinely ambiguous: do NOT force left/right identity
+                res.identity_ambiguous = True
+                res.ambiguous_count = 2
+                return res
+
+            if cost_lr <= cost_rl:
+                left_c, right_c = cands[0], cands[1]
+            else:
+                left_c, right_c = cands[1], cands[0]
+
+            id_conf = float(np.clip(margin / 0.25, 0.30, 1.0))
+            res.left_cand = left_c
+            res.right_cand = right_c
+            res.left_identity_conf = id_conf
+            res.right_identity_conf = id_conf
+
+            # Detect whether MediaPipe handedness disagreed with persistent resolved identity
+            mp_l = self._mp_expected_side(left_c.raw_label, mirrored)
+            mp_r = self._mp_expected_side(right_c.raw_label, mirrored)
+            if mp_l != "left" or mp_r != "right":
+                res.identity_switch_event = True
+
+            if not res.hands_overlapping or id_conf >= 0.55:
+                self._update_track("left", left_c.wrist_xy, t_sec)
+                self._update_track("right", right_c.wrist_xy, t_sec)
+            return res
+
+        # Single candidate case
+        cand = cands[0]
+        pred_l, fresh_l = self._predict_track_xy("left", t_sec)
+        pred_r, fresh_r = self._predict_track_xy("right", t_sec)
+
+        # Check if 1 candidate sits right in the middle of two active overlapping tracks (complete occlusion!)
+        if pred_l is not None and pred_r is not None:
+            track_sep = float(np.linalg.norm(pred_l - pred_r))
+            d_l = float(np.linalg.norm(cand.wrist_xy - pred_l))
+            d_r = float(np.linalg.norm(cand.wrist_xy - pred_r))
+            if track_sep <= self.OVERLAP_WRIST_DIST_THRESHOLD * 1.4 or (
+                d_l < 0.085 and d_r < 0.085
+            ):
+                res.hands_overlapping = True
+                res.overlap_iou = max(res.overlap_iou, 0.50)
+
+        c_l = self._candidate_side_cost(
+            cand, "left", t_sec=t_sec, pose_2d=pose_2d, pose_vis=pose_vis,
+            mirrored=mirrored, hands_overlapping=res.hands_overlapping,
+        )
+        c_r = self._candidate_side_cost(
+            cand, "right", t_sec=t_sec, pose_2d=pose_2d, pose_vis=pose_vis,
+            mirrored=mirrored, hands_overlapping=res.hands_overlapping,
+        )
+        margin = abs(c_l - c_r)
+
+        # Explicit ambiguity detection for 1-hand candidate:
+        # 1) Small cost margin between left and right, OR
+        # 2) Complete occlusion between two active tracks with weak handedness/pose disambiguation, OR
+        # 3) No pose/track context and MediaPipe handedness score is near chance (< 0.58)
+        no_spatial_context = (pred_l is None and pred_r is None) and (
+            pose_2d is None
+            or pose_vis is None
+            or float(pose_vis[LEFT_WRIST]) < 0.35
+            or float(pose_vis[RIGHT_WRIST]) < 0.35
+        )
+        if margin < self.AMBIGUITY_MARGIN or (no_spatial_context and cand.score < 0.58):
+            res.identity_ambiguous = True
+            res.ambiguous_count = 1
+            return res
+
+        chosen_side = "left" if c_l <= c_r else "right"
+        id_conf = float(np.clip(margin / 0.22, 0.30, 1.0))
+        mp_side = self._mp_expected_side(cand.raw_label, mirrored)
+        if mp_side != chosen_side:
+            res.identity_switch_event = True
+
+        if chosen_side == "left":
+            res.left_cand = cand
+            res.left_identity_conf = id_conf
+        else:
+            res.right_cand = cand
+            res.right_identity_conf = id_conf
+
+        if not res.hands_overlapping or id_conf >= 0.55:
+            self._update_track(chosen_side, cand.wrist_xy, t_sec)
+        return res
 
 
 class _SynchronousHandStabilizer:
-    """Confidence-aware hand landmark stabilizer with physiological velocity outlier rejection."""
+    """Confidence- and occlusion-aware hand landmark stabilizer with palm-basis and finger-angle flip guards."""
 
     MAX_FINGER_SPEED_MPS = 2.8  # Maximum plausible fingertip speed relative to wrist (m/s)
+    MIN_HOLD_CONFIDENCE = 0.40  # Minimum last observed hand score required to hold across stride/brief occlusion
+    MAX_HOLD_FRAMES = 6  # Maximum consecutive non-observed frames before resetting stale hand state
+    MAX_HOLD_AGE_S = 0.35  # Maximum elapsed time (s) since last fresh detection before resetting stale landmarks
+    PALM_FLIP_THRESHOLD_RAD = 1.35  # ~77 deg single-frame palm basis flip threshold
+    FINGER_JUMP_THRESHOLD_RAD = 0.85  # Single-frame finger bend jump threshold during occlusion
+    RECOVERY_RAMP_FRAMES = 4  # Smooth re-acquisition ramp after occlusion/missing interval
 
     def __init__(self, side: str) -> None:
         self.side = side
@@ -116,6 +548,13 @@ class _SynchronousHandStabilizer:
         self._last_score: float = 0.0
         self._missing_count: int = 0
         self._uncertainty_m = np.full(21, 0.015, dtype=np.float64)
+        self._last_lm_conf = np.ones(21, dtype=np.float64)
+        self._palm_basis: np.ndarray | None = None
+        self._finger_angles: np.ndarray | None = None
+        self._was_occluded_or_missing: bool = False
+        self._occlusion_start_t: float | None = None
+        self._last_recovery_time_s: float = 0.0
+        self._recovery_frames_remaining: int = 0
 
     def reset(self) -> None:
         self._filter_3d.reset()
@@ -125,23 +564,123 @@ class _SynchronousHandStabilizer:
         self._last_score = 0.0
         self._missing_count = 0
         self._uncertainty_m = np.full(21, 0.015, dtype=np.float64)
+        self._last_lm_conf = np.ones(21, dtype=np.float64)
+        self._palm_basis = None
+        self._finger_angles = None
+        self._was_occluded_or_missing = False
+        self._occlusion_start_t = None
+        self._recovery_frames_remaining = 0
 
-    def update_observed(self, obs: HandObservation, t_sec: float) -> HandObservation:
+    @property
+    def last_recovery_time_s(self) -> float:
+        return float(self._last_recovery_time_s)
+
+    def update_observed(
+        self,
+        obs: HandObservation,
+        t_sec: float,
+        *,
+        overlap_iou: float = 0.0,
+        is_occluded: bool = False,
+        identity_confidence: float = 1.0,
+        raw_landmark_conf: np.ndarray | None = None,
+    ) -> HandObservation:
         raw_3d = obs.landmarks_3d.copy()
         raw_3d = raw_3d - raw_3d[HAND_WRIST : HAND_WRIST + 1]
 
+        lm_conf, valid_mask, is_collapsed = assess_hand_landmark_confidence(
+            obs.landmarks_2d,
+            raw_3d,
+            obs.score,
+            raw_landmark_conf=raw_landmark_conf,
+            overlap_iou=overlap_iou,
+        )
+
+        # If landmarks are geometrically collapsed (e.g., severe overlap folding), do NOT corrupt state
+        if is_collapsed and self._pos_3d is not None:
+            held = self.hold_current(
+                None,
+                t_sec,
+                wrist_vis=0.0,
+                active_miss=True,
+                is_occluded=True,
+                overlap_iou=overlap_iou,
+            )
+            if held is not None:
+                return held
+
+        new_palm_basis, _ = compute_palm_basis_3d(raw_3d, self.side)
+        new_finger_angles = compute_finger_bend_angles_3d(raw_3d)
+
+        palm_jump_rad = 0.0
+        finger_jump_rad = 0.0
+        palm_flip_damped = False
+
         if self._pos_3d is not None and self._last_t is not None:
             dt = max(t_sec - self._last_t, 1e-3)
-            max_disp = max(self.MAX_FINGER_SPEED_MPS * dt, 0.025)
+
+            # Check for sudden palm orientation flip
+            if self._palm_basis is not None and new_palm_basis is not None:
+                palm_jump_rad = _rotation_angle_rad(self._palm_basis, new_palm_basis)
+                if palm_jump_rad > self.PALM_FLIP_THRESHOLD_RAD and (is_occluded or dt < 0.15):
+                    # Strongly damp sudden single-frame palm flip instead of inverting the hand
+                    raw_3d = 0.88 * self._pos_3d + 0.12 * raw_3d
+                    lm_conf = lm_conf * 0.45
+                    valid_mask = lm_conf >= 0.35
+                    palm_flip_damped = True
+
+            # Check for sudden finger-angle discontinuities
+            if self._finger_angles is not None:
+                f_deltas = np.abs(new_finger_angles - self._finger_angles)
+                finger_jump_rad = float(np.max(f_deltas))
+                if finger_jump_rad > self.FINGER_JUMP_THRESHOLD_RAD and is_occluded:
+                    for f_idx, chain in enumerate(_FINGER_CHAINS):
+                        if f_deltas[f_idx] > self.FINGER_JUMP_THRESHOLD_RAD:
+                            for lm_i in chain:
+                                raw_3d[lm_i] = 0.80 * self._pos_3d[lm_i] + 0.20 * raw_3d[lm_i]
+                                lm_conf[lm_i] *= 0.50
+                    valid_mask = lm_conf >= 0.35
+
+            # Physiological velocity outlier gate (tighter during overlap occlusion)
+            speed_limit = self.MAX_FINGER_SPEED_MPS * (0.55 if is_occluded else 1.0)
+            max_disp = max(speed_limit * dt, 0.018 if is_occluded else 0.025)
             diff = raw_3d - self._pos_3d
             dist = np.linalg.norm(diff, axis=-1)
             outliers = dist > max_disp
             if np.any(outliers):
                 scale = np.minimum(max_disp / np.maximum(dist, 1e-6), 1.0)[:, None]
                 raw_3d = self._pos_3d + diff * scale
-            self._uncertainty_m = 0.8 * self._uncertainty_m + 0.2 * np.clip(dist, 0.004, 0.08)
+            self._uncertainty_m = 0.8 * self._uncertainty_m + 0.2 * np.clip(
+                dist + (0.025 * overlap_iou if is_occluded else 0.0), 0.004, 0.09
+            )
+
+            # Smooth recovery detection when transitioning out of occlusion / missing gap
+            if self._was_occluded_or_missing and not is_occluded and not is_collapsed:
+                if self._occlusion_start_t is not None:
+                    self._last_recovery_time_s = max(0.0, float(t_sec) - self._occlusion_start_t)
+                    self._occlusion_start_t = None
+                self._was_occluded_or_missing = False
+                self._recovery_frames_remaining = self.RECOVERY_RAMP_FRAMES
+                if dt > 0.10:
+                    self._filter_3d.reset()
+        elif is_occluded:
+            self._was_occluded_or_missing = True
+            if self._occlusion_start_t is None:
+                self._occlusion_start_t = float(t_sec)
+
+        if is_occluded:
+            self._was_occluded_or_missing = True
+            if self._occlusion_start_t is None:
+                self._occlusion_start_t = float(t_sec)
 
         filtered_3d = self._filter_3d.filter(raw_3d, t_sec)
+
+        # Apply smooth re-acquisition ramp after occlusion/separation so hands never snap
+        if self._recovery_frames_remaining > 0 and self._pos_3d is not None:
+            ramp_alpha = 1.0 / float(self._recovery_frames_remaining + 1)
+            filtered_3d = (1.0 - ramp_alpha) * self._pos_3d + ramp_alpha * filtered_3d
+            self._recovery_frames_remaining -= 1
+
         if self._pos_3d is not None and self._pos_2d is not None:
             move_2d = float(np.mean(np.linalg.norm(obs.landmarks_2d[:, :2] - self._pos_2d[:, :2], axis=-1)))
             if move_2d < 0.006:
@@ -152,43 +691,195 @@ class _SynchronousHandStabilizer:
         self._last_t = t_sec
         self._last_score = obs.score
         self._missing_count = 0
+        self._last_lm_conf = lm_conf.copy()
 
+        # Recompute stabilized palm basis and finger angles from filtered 3D landmarks
+        stab_palm_basis, _ = compute_palm_basis_3d(self._pos_3d, self.side)
+        if stab_palm_basis is not None and not palm_flip_damped:
+            self._palm_basis = stab_palm_basis
+        self._finger_angles = compute_finger_bend_angles_3d(self._pos_3d)
+
+        mean_lm_conf = float(np.mean(lm_conf))
+        eff_score = float(np.clip(obs.score, 0.0, 1.0))
         return HandObservation(
             handedness=self.side,
             landmarks_2d=self._pos_2d.copy(),
             landmarks_3d=self._pos_3d.copy(),
-            score=obs.score,
+            score=eff_score,
             timestamp=t_sec,
-            tracking_valid=obs.score >= 0.40,
+            tracking_valid=(eff_score >= 0.40 and not is_collapsed and mean_lm_conf >= 0.30),
             uncertainty_m=self._uncertainty_m.copy(),
             is_held=False,
+            is_fresh=True,
+            landmark_confidence=lm_conf,
+            landmark_valid_mask=valid_mask,
+            is_occluded=bool(is_occluded or is_collapsed),
+            overlap_iou=float(overlap_iou),
+            identity_confidence=float(identity_confidence),
+            identity_ambiguous=False,
+            palm_basis=self._palm_basis.copy() if self._palm_basis is not None else None,
+            palm_orientation_jump_rad=float(palm_jump_rad),
+            finger_angle_jump_rad=float(finger_jump_rad),
+            hold_age_s=0.0,
         )
 
-    def hold_current(self, pose_2d: np.ndarray | None, t_sec: float, wrist_vis: float = 1.0) -> HandObservation | None:
-        """Holds the last observed hand pose during stride frames while growing uncertainty."""
-        if wrist_vis < 0.45:
+    def hold_current(
+        self,
+        pose_2d: np.ndarray | None,
+        t_sec: float,
+        wrist_vis: float = 1.0,
+        *,
+        active_miss: bool = False,
+        is_occluded: bool = False,
+        overlap_iou: float = 0.0,
+        identity_ambiguous: bool = False,
+    ) -> HandObservation | None:
+        """Holds the last observed hand pose across stride frames or brief occlusion using strict TTL & confidence decay.
+
+        Never fabricates landmarks, never marks held landmarks as fresh (`is_fresh=False`, `is_held=True`),
+        and never holds missing hand positions indefinitely (`MAX_HOLD_FRAMES`, `MAX_HOLD_AGE_S`).
+        """
+        if self._pos_3d is None or self._pos_2d is None or self._last_t is None:
+            return None
+
+        age_s = max(0.0, float(t_sec) - self._last_t)
+        self._missing_count += 2 if active_miss else 1
+
+        if active_miss or is_occluded or identity_ambiguous:
+            self._was_occluded_or_missing = True
+            if self._occlusion_start_t is None:
+                self._occlusion_start_t = float(t_sec)
+
+        if (
+            self._last_score < self.MIN_HOLD_CONFIDENCE
+            or self._missing_count > self.MAX_HOLD_FRAMES
+            or age_s > self.MAX_HOLD_AGE_S
+        ):
             self.reset()
             return None
-        self._missing_count += 1
-        if self._pos_3d is not None and self._pos_2d is not None and self._missing_count <= 10:
-            w_idx = LEFT_WRIST if self.side == "left" else RIGHT_WRIST
-            pos_2d = self._pos_2d.copy()
-            if pose_2d is not None:
-                wrist_shift = pose_2d[w_idx, :2] - pos_2d[HAND_WRIST, :2]
-                pos_2d[:, :2] += wrist_shift
-                self._pos_2d = pos_2d
-            held_unc = np.clip(self._uncertainty_m * (1.15 ** self._missing_count), 0.005, 0.12)
-            return HandObservation(
-                handedness=self.side,
-                landmarks_2d=pos_2d,
-                landmarks_3d=self._pos_3d.copy(),
-                score=max(self._last_score * (0.94 ** self._missing_count), 0.25),
-                timestamp=t_sec,
-                tracking_valid=self._missing_count <= 4,
-                uncertainty_m=held_unc,
-                is_held=True,
-            )
-        return None
+
+        w_idx = LEFT_WRIST if self.side == "left" else RIGHT_WRIST
+        pos_2d = self._pos_2d.copy()
+        # Only anchor 2D overlay translation to pose wrist when pose wrist visibility is reliable
+        if pose_2d is not None and wrist_vis >= 0.45:
+            wrist_shift = pose_2d[w_idx, :2] - pos_2d[HAND_WRIST, :2]
+            pos_2d[:, :2] += wrist_shift
+            self._pos_2d = pos_2d
+
+        held_unc = np.clip(self._uncertainty_m * (1.15 ** self._missing_count), 0.005, 0.12)
+        decayed_score = max(self._last_score * (0.94 ** self._missing_count), 0.25)
+        decayed_lm_conf = np.clip(self._last_lm_conf * (0.88 ** self._missing_count), 0.0, 1.0)
+        return HandObservation(
+            handedness=self.side,
+            landmarks_2d=pos_2d,
+            landmarks_3d=self._pos_3d.copy(),
+            score=decayed_score,
+            timestamp=t_sec,
+            tracking_valid=(
+                self._missing_count <= 4
+                and age_s <= 0.25
+                and not identity_ambiguous
+                and not is_occluded
+            ),
+            uncertainty_m=held_unc,
+            is_held=True,
+            is_fresh=False,
+            landmark_confidence=decayed_lm_conf,
+            landmark_valid_mask=(decayed_lm_conf >= 0.35),
+            is_occluded=bool(is_occluded or active_miss),
+            overlap_iou=float(overlap_iou),
+            identity_confidence=0.0 if identity_ambiguous else max(0.35, 1.0 - 0.12 * self._missing_count),
+            identity_ambiguous=bool(identity_ambiguous),
+            palm_basis=self._palm_basis.copy() if self._palm_basis is not None else None,
+            palm_orientation_jump_rad=0.0,
+            finger_angle_jump_rad=0.0,
+            hold_age_s=float(age_s),
+        )
+
+
+class _AsyncHandWorker:
+    """Single-slot bounded asynchronous HandLandmarker worker with monotonic ordering and clean shutdown.
+
+    Uses a 1-slot latest-frame mailbox (never grows an unbounded queue) so the main perception/control
+    loop never blocks on HandLandmarker inference. Out-of-order timestamps are rejected, and stale results
+    older than `max_result_age_s` are ignored by the consumer.
+    """
+
+    def __init__(self, hand_landmarker: object, *, max_result_age_s: float = 0.25) -> None:
+        self._hand_landmarker = hand_landmarker
+        self.max_result_age_s = float(max_result_age_s)
+        self._lock = threading.Lock()
+        self._has_work = threading.Event()
+        self._stopped = False
+
+        # Single-slot input mailbox (overwritten with latest frame to prevent queue buildup)
+        self._pending_rgb: np.ndarray | None = None
+        self._pending_ts_ms: int = -1
+        self._last_submitted_ts_ms: int = -1
+
+        # Latest completed result slot
+        self._latest_result: object | None = None
+        self._latest_result_ts_ms: int = -1
+        self._last_consumed_ts_ms: int = -1
+        self.error: str | None = None
+
+        self._thread = threading.Thread(target=self._loop, name="async_hand_mp", daemon=True)
+        self._thread.start()
+
+    def submit(self, rgb_hand: np.ndarray, ts_ms: int) -> None:
+        """Non-blocking overwrite of the 1-slot mailbox with the latest frame."""
+        if self._stopped:
+            return
+        with self._lock:
+            if ts_ms <= self._last_submitted_ts_ms:
+                return
+            self._pending_rgb = rgb_hand
+            self._pending_ts_ms = int(ts_ms)
+            self._last_submitted_ts_ms = int(ts_ms)
+            self._has_work.set()
+
+    def _loop(self) -> None:
+        last_ran_ts = -1
+        while not self._stopped:
+            self._has_work.wait(timeout=0.1)
+            with self._lock:
+                self._has_work.clear()
+                rgb = self._pending_rgb
+                ts_ms = self._pending_ts_ms
+                self._pending_rgb = None
+            if self._stopped or rgb is None or ts_ms <= last_ran_ts:
+                continue
+            try:
+                mp_hand_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                res = self._hand_landmarker.detect_for_video(mp_hand_image, ts_ms)
+                last_ran_ts = ts_ms
+                with self._lock:
+                    if ts_ms > self._latest_result_ts_ms:
+                        self._latest_result = res
+                        self._latest_result_ts_ms = ts_ms
+            except Exception as exc:  # noqa: BLE001
+                self.error = str(exc)
+
+    def poll_latest(self, current_t_sec: float) -> tuple[object | None, float | None]:
+        """Returns `(hand_res, result_t_sec)` if a fresh, unconsumed, non-stale result is ready, else `(None, None)`."""
+        with self._lock:
+            res = self._latest_result
+            res_ts_ms = self._latest_result_ts_ms
+            if res is None or res_ts_ms <= self._last_consumed_ts_ms:
+                return None, None
+            res_t_sec = res_ts_ms / 1000.0
+            age_s = max(0.0, float(current_t_sec) - res_t_sec)
+            if age_s > self.max_result_age_s:
+                # Mark stale result consumed so we never apply expired landmarks
+                self._last_consumed_ts_ms = res_ts_ms
+                return None, None
+            self._last_consumed_ts_ms = res_ts_ms
+            return res, res_t_sec
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        self._stopped = True
+        self._has_work.set()
+        self._thread.join(timeout=timeout_s)
 
 
 class PoseHandTracker:
@@ -208,6 +899,9 @@ class PoseHandTracker:
         enable_hands: bool = True,
         hand_stride: int = 2,
         inference_width: int = 256,
+        hand_inference_width: int = 384,
+        async_hands: bool = False,
+        max_async_hand_age_s: float = 0.25,
     ) -> None:
         pose_path = Path(pose_model_path)
         hand_path = Path(hand_model_path)
@@ -220,12 +914,22 @@ class PoseHandTracker:
         self.enable_hands = bool(enable_hands)
         self.hand_stride = max(int(hand_stride), 1)
         self.inference_width = max(int(inference_width), 160)
+        self.hand_inference_width = max(int(hand_inference_width), 160)
+        self.async_hands = bool(async_hands) and self.enable_hands
+        self.max_async_hand_age_s = float(max_async_hand_age_s)
         self._last_timestamp_ms = -1
         self._last_t_sec: float | None = None
         self._frame_count = 0
+        self._async_hand_worker: _AsyncHandWorker | None = None
+        self._hand_executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="hand_mp")
+            if (self.enable_hands and not self.async_hands)
+            else None
+        )
 
         self._left_stabilizer = _SynchronousHandStabilizer("left")
         self._right_stabilizer = _SynchronousHandStabilizer("right")
+        self._identity_tracker = _HandIdentityTracker()
 
         self._pose_3d_filter = OneEuroFilter(min_cutoff=1.0, beta=0.35, d_cutoff=1.2)
         self._pose_2d_filter = OneEuroFilter(min_cutoff=1.3, beta=0.35, d_cutoff=1.2)
@@ -256,8 +960,21 @@ class PoseHandTracker:
                 min_tracking_confidence=min_hand_confidence,
             )
             self._hand_landmarker = mp_vision.HandLandmarker.create_from_options(hand_options)
+            if self.async_hands:
+                self._async_hand_worker = _AsyncHandWorker(
+                    self._hand_landmarker,
+                    max_result_age_s=self.max_async_hand_age_s,
+                )
 
     def close(self) -> None:
+        async_worker = getattr(self, "_async_hand_worker", None)
+        if async_worker is not None:
+            async_worker.close()
+            self._async_hand_worker = None
+        hand_exec = getattr(self, "_hand_executor", None)
+        if hand_exec is not None:
+            hand_exec.shutdown(wait=True)
+            self._hand_executor = None
         if self._pose_landmarker is not None:
             self._pose_landmarker.close()
         if self._hand_landmarker is not None:
@@ -321,6 +1038,34 @@ class PoseHandTracker:
 
         return cleaned, rejected
 
+    @staticmethod
+    def _resolve_hand_side(
+        raw_label: str,
+        pts_2d: np.ndarray,
+        pose_2d: np.ndarray | None,
+        pose_vis: np.ndarray | None,
+        mirrored: bool,
+    ) -> str:
+        """Resolves anatomical left/right hand identity using high-confidence pose wrists or MediaPipe handedness."""
+        if (
+            pose_2d is not None
+            and pose_vis is not None
+            and float(pose_vis[LEFT_WRIST]) >= 0.35
+            and float(pose_vis[RIGHT_WRIST]) >= 0.35
+        ):
+            hand_wrist_xy = pts_2d[HAND_WRIST, :2]
+            l_wrist_xy = pose_2d[LEFT_WRIST, :2]
+            r_wrist_xy = pose_2d[RIGHT_WRIST, :2]
+            wrist_sep = float(np.linalg.norm(l_wrist_xy - r_wrist_xy))
+            d_left = float(np.linalg.norm(hand_wrist_xy - l_wrist_xy))
+            d_right = float(np.linalg.norm(hand_wrist_xy - r_wrist_xy))
+            if wrist_sep > 0.04 and min(d_left, d_right) <= 0.25:
+                return "left" if d_left <= d_right else "right"
+
+        if mirrored:
+            return "right" if raw_label == "left" else "left"
+        return raw_label
+
     def process(self, bgr_frame: np.ndarray, timestamp_ms: int, mirrored: bool = True) -> PerceptionResult:
         """Runs synchronous body pose + hand landmark detection with uncertainty and outlier rejection."""
         ts_ms = max(int(timestamp_ms), self._last_timestamp_ms + 1)
@@ -339,6 +1084,34 @@ class PoseHandTracker:
 
         rgb_small = np.ascontiguousarray(cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB))
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
+
+        # Decouple hand detection from pose_detected / wrist_vis gating so hands remain detectable
+        # even when pose temporarily fails or wrists are near frame borders.
+        async_worker = getattr(self, "_async_hand_worker", None)
+        run_hands_this_frame = (
+            self._hand_landmarker is not None
+            and ((self._frame_count - 1) % self.hand_stride == 0)
+        )
+
+        hand_future: Future | None = None
+        hand_res_sync = None
+        if run_hands_this_frame and self._hand_landmarker is not None:
+            if w > self.hand_inference_width:
+                hand_h = max(int(round(h * (self.hand_inference_width / w))), 1)
+                hand_bgr = cv2.resize(bgr_frame, (self.hand_inference_width, hand_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                hand_bgr = bgr_frame
+            rgb_hand = np.ascontiguousarray(cv2.cvtColor(hand_bgr, cv2.COLOR_BGR2RGB))
+            if async_worker is not None:
+                async_worker.submit(rgb_hand, ts_ms)
+            else:
+                mp_hand_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_hand)
+                if self._hand_executor is not None:
+                    hand_future = self._hand_executor.submit(
+                        self._hand_landmarker.detect_for_video, mp_hand_image, ts_ms
+                    )
+                else:
+                    hand_res_sync = self._hand_landmarker.detect_for_video(mp_hand_image, ts_ms)
 
         pose_res = self._pose_landmarker.detect_for_video(mp_image, ts_ms)
 
@@ -400,76 +1173,141 @@ class PoseHandTracker:
             self._pose_2d_filter.reset()
             self._pose_3d_filter.reset()
             self._last_valid_3d = None
-            self._left_stabilizer.reset()
-            self._right_stabilizer.reset()
-
-        run_hands_this_frame = (
-            self._hand_landmarker is not None
-            and pose_detected
-            and ((self._frame_count - 1) % self.hand_stride == 0)
-        )
-
-        if run_hands_this_frame and pose_vis is not None:
-            if pose_vis[LEFT_WRIST] < 0.35 and pose_vis[RIGHT_WRIST] < 0.35:
-                run_hands_this_frame = False
 
         detected_left: HandObservation | None = None
         detected_right: HandObservation | None = None
+        hand_result_evaluated = False
+        hand_obs_t_sec = t_sec
 
-        if run_hands_this_frame and self._hand_landmarker is not None:
-            hand_res = self._hand_landmarker.detect_for_video(mp_image, ts_ms)
-            if hand_res.hand_landmarks and hand_res.hand_world_landmarks:
-                for lm2, lm3, cat_list in zip(
-                    hand_res.hand_landmarks,
-                    hand_res.hand_world_landmarks,
-                    hand_res.handedness,
-                ):
-                    if not cat_list:
-                        continue
-                    raw_label = cat_list[0].category_name.lower()
-                    score = float(cat_list[0].score)
-                    pts_2d = np.array([[p.x, p.y, p.z] for p in lm2], dtype=np.float64)
-                    pts_3d = np.array([[p.x, p.y, p.z] for p in lm3], dtype=np.float64)
+        if async_worker is not None:
+            hand_res, res_t_sec = async_worker.poll_latest(t_sec)
+            if hand_res is not None:
+                hand_result_evaluated = True
+                if res_t_sec is not None:
+                    hand_obs_t_sec = res_t_sec
+        elif run_hands_this_frame and self._hand_landmarker is not None:
+            hand_res = hand_future.result() if hand_future is not None else hand_res_sync
+            hand_result_evaluated = True
+        else:
+            hand_res = None
 
-                    if pose_2d is not None:
-                        hand_wrist_xy = pts_2d[HAND_WRIST, :2]
-                        d_left = float(np.linalg.norm(hand_wrist_xy - pose_2d[LEFT_WRIST, :2]))
-                        d_right = float(np.linalg.norm(hand_wrist_xy - pose_2d[RIGHT_WRIST, :2]))
-                        side = "left" if d_left <= d_right else "right"
-                    else:
-                        if mirrored:
-                            side = "right" if raw_label == "left" else "left"
-                        else:
-                            side = raw_label
+        identity_tracker = getattr(self, "_identity_tracker", None)
+        if identity_tracker is None:
+            identity_tracker = _HandIdentityTracker()
+            self._identity_tracker = identity_tracker
 
-                    obs = HandObservation(
-                        handedness=side,
-                        landmarks_2d=pts_2d,
-                        landmarks_3d=pts_3d,
+        raw_candidates: list[_RawHandCandidate] = []
+        if hand_res is not None and hand_res.hand_landmarks and hand_res.hand_world_landmarks:
+            for lm2, lm3, cat_list in zip(
+                hand_res.hand_landmarks,
+                hand_res.hand_world_landmarks,
+                hand_res.handedness,
+            ):
+                if not cat_list:
+                    continue
+                raw_label = cat_list[0].category_name.lower()
+                score = float(cat_list[0].score)
+                pts_2d = np.array([[p.x, p.y, p.z] for p in lm2], dtype=np.float64)
+                pts_3d = np.array([[p.x, p.y, p.z] for p in lm3], dtype=np.float64)
+                raw_lm_conf = np.array(
+                    [
+                        min(
+                            float(getattr(p, "visibility", 1.0) if getattr(p, "visibility", None) is not None else 1.0),
+                            float(getattr(p, "presence", 1.0) if getattr(p, "presence", None) is not None else 1.0),
+                        )
+                        for p in lm2
+                    ],
+                    dtype=np.float64,
+                )
+                raw_candidates.append(
+                    _RawHandCandidate(
+                        raw_label=raw_label,
                         score=score,
-                        timestamp=t_sec,
+                        pts_2d=pts_2d,
+                        pts_3d=pts_3d,
+                        raw_landmark_conf=raw_lm_conf,
+                        bbox_2d=_hand_bbox_2d(pts_2d),
+                        wrist_xy=pts_2d[HAND_WRIST, :2].copy(),
+                        centroid_xy=np.mean(pts_2d[:, :2], axis=0),
                     )
-                    if side == "left" and (detected_left is None or obs.score > detected_left.score):
-                        detected_left = obs
-                    elif side == "right" and (detected_right is None or obs.score > detected_right.score):
-                        detected_right = obs
+                )
+
+        id_assign = identity_tracker.assign(
+            raw_candidates,
+            pose_2d=pose_2d,
+            pose_vis=pose_vis,
+            t_sec=hand_obs_t_sec,
+            mirrored=mirrored,
+        )
+
+        if id_assign.left_cand is not None:
+            c = id_assign.left_cand
+            detected_left = HandObservation(
+                handedness="left",
+                landmarks_2d=c.pts_2d,
+                landmarks_3d=c.pts_3d,
+                score=c.score,
+                timestamp=hand_obs_t_sec,
+                identity_confidence=id_assign.left_identity_conf,
+                is_occluded=id_assign.hands_overlapping,
+                overlap_iou=id_assign.overlap_iou,
+            )
+
+        if id_assign.right_cand is not None:
+            c = id_assign.right_cand
+            detected_right = HandObservation(
+                handedness="right",
+                landmarks_2d=c.pts_2d,
+                landmarks_3d=c.pts_3d,
+                score=c.score,
+                timestamp=hand_obs_t_sec,
+                identity_confidence=id_assign.right_identity_conf,
+                is_occluded=id_assign.hands_overlapping,
+                overlap_iou=id_assign.overlap_iou,
+            )
 
         l_wrist_vis = float(pose_vis[LEFT_WRIST]) if pose_vis is not None else 0.0
         r_wrist_vis = float(pose_vis[RIGHT_WRIST]) if pose_vis is not None else 0.0
 
-        if detected_left is not None and l_wrist_vis >= 0.35:
-            left_hand = self._left_stabilizer.update_observed(detected_left, t_sec)
-        elif pose_detected:
-            left_hand = self._left_stabilizer.hold_current(pose_2d, t_sec, wrist_vis=l_wrist_vis)
+        if detected_left is not None and id_assign.left_cand is not None:
+            left_hand = self._left_stabilizer.update_observed(
+                detected_left,
+                hand_obs_t_sec,
+                overlap_iou=id_assign.overlap_iou,
+                is_occluded=id_assign.hands_overlapping,
+                identity_confidence=id_assign.left_identity_conf,
+                raw_landmark_conf=id_assign.left_cand.raw_landmark_conf,
+            )
         else:
-            left_hand = None
+            left_hand = self._left_stabilizer.hold_current(
+                pose_2d,
+                t_sec,
+                wrist_vis=l_wrist_vis,
+                active_miss=hand_result_evaluated,
+                is_occluded=id_assign.hands_overlapping or id_assign.identity_ambiguous,
+                overlap_iou=id_assign.overlap_iou,
+                identity_ambiguous=id_assign.identity_ambiguous,
+            )
 
-        if detected_right is not None and r_wrist_vis >= 0.35:
-            right_hand = self._right_stabilizer.update_observed(detected_right, t_sec)
-        elif pose_detected:
-            right_hand = self._right_stabilizer.hold_current(pose_2d, t_sec, wrist_vis=r_wrist_vis)
+        if detected_right is not None and id_assign.right_cand is not None:
+            right_hand = self._right_stabilizer.update_observed(
+                detected_right,
+                hand_obs_t_sec,
+                overlap_iou=id_assign.overlap_iou,
+                is_occluded=id_assign.hands_overlapping,
+                identity_confidence=id_assign.right_identity_conf,
+                raw_landmark_conf=id_assign.right_cand.raw_landmark_conf,
+            )
         else:
-            right_hand = None
+            right_hand = self._right_stabilizer.hold_current(
+                pose_2d,
+                t_sec,
+                wrist_vis=r_wrist_vis,
+                active_miss=hand_result_evaluated,
+                is_occluded=id_assign.hands_overlapping or id_assign.identity_ambiguous,
+                overlap_iou=id_assign.overlap_iou,
+                identity_ambiguous=id_assign.identity_ambiguous,
+            )
 
         sh_valid = (
             pose_detected
@@ -490,4 +1328,11 @@ class PoseHandTracker:
             pose_confidence=raw_conf,
             pose_uncertainty_m=self._pose_uncertainty_m.copy() if pose_detected else None,
             outlier_rejected_joints=rejected_joints,
+            hands_overlapping=id_assign.hands_overlapping,
+            hand_overlap_iou=id_assign.overlap_iou,
+            hand_identity_ambiguous=id_assign.identity_ambiguous,
+            hand_identity_switch_event=id_assign.identity_switch_event,
+            ambiguous_hand_count=id_assign.ambiguous_count,
+            left_hand_recovery_time_s=self._left_stabilizer.last_recovery_time_s,
+            right_hand_recovery_time_s=self._right_stabilizer.last_recovery_time_s,
         )
