@@ -106,12 +106,17 @@ class UnitreeG1Simulator:
         # Precompute body sets for left hand and right hand to attribute real MuJoCo contacts
         self._left_hand_body_ids: set[int] = set()
         self._right_hand_body_ids: set[int] = set()
+        self._upper_body_collision_ids: set[int] = set()
         for bid in range(self.model.nbody):
             bname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
             if "left_hand" in bname or "left_wrist" in bname:
                 self._left_hand_body_ids.add(bid)
             elif "right_hand" in bname or "right_wrist" in bname:
                 self._right_hand_body_ids.add(bid)
+            if bid > 0 and any(tok in bname for tok in ("wrist", "elbow", "shoulder", "hand")):
+                self._upper_body_collision_ids.add(bid)
+        self._last_safe_q_values: np.ndarray | None = None
+        self.collision_interventions: int = 0
 
         self._ego_left_cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "ego_left_cam")
         self._ego_right_cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "ego_right_cam")
@@ -121,6 +126,8 @@ class UnitreeG1Simulator:
         self._prev_r_grip = 0.0
         self._l_stable_frames = 0
         self._r_stable_frames = 0
+        self._last_safe_q_values = None
+        self.collision_interventions = 0
 
         self.last_force_telemetry = HandForceTelemetry(
             left_grip_ratio=0.0,
@@ -318,6 +325,8 @@ class UnitreeG1Simulator:
         self._prev_r_grip = 0.0
         self._l_stable_frames = 0
         self._r_stable_frames = 0
+        self._last_safe_q_values = None
+        self.collision_interventions = 0
         self.last_force_telemetry = HandForceTelemetry(
             left_grip_ratio=0.0,
             right_grip_ratio=0.0,
@@ -357,6 +366,22 @@ class UnitreeG1Simulator:
         """Returns `(q_actual, q_dot_actual)` from MuJoCo `data.qpos` and `data.qvel`."""
         return self.get_controlled_qpos(qpos_indices), self.get_controlled_qvel(qpos_indices)
 
+    def _has_executed_upper_body_penetration(self) -> bool:
+        """Checks `self.data.contact` for any non-adjacent upper-body mesh penetration (`con.dist < 0`)."""
+        for ci in range(int(self.data.ncon)):
+            con = self.data.contact[ci]
+            if con.dist >= 0.0:
+                continue
+            b1 = int(self.model.geom_bodyid[con.geom1])
+            b2 = int(self.model.geom_bodyid[con.geom2])
+            if b1 <= 0 or b2 <= 0:
+                continue
+            if self.model.body_parentid[b1] == b2 or self.model.body_parentid[b2] == b1:
+                continue
+            if b1 in self._upper_body_collision_ids or b2 in self._upper_body_collision_ids:
+                return True
+        return False
+
     def apply_controlled_joints(
         self,
         qpos_indices: np.ndarray,
@@ -371,17 +396,19 @@ class UnitreeG1Simulator:
         left_grip_ratio: float = 0.0,
         right_grip_ratio: float = 0.0,
         dt: float = 1.0 / 30.0,
+        enforce_collision_guard: bool = False,
     ) -> HandForceTelemetry:
         """Applies controller joint positions and velocities to the welded standing base, updates actuators, and runs collision detection."""
+        q_applied = np.asarray(q_values, dtype=np.float64).copy()
         self.data.qpos[:] = self._base_qpos
-        self.data.qpos[qpos_indices] = q_values
+        self.data.qpos[qpos_indices] = q_applied
         self.data.qvel[:] = 0.0
         if q_dot_values is not None:
             dof_indices = np.maximum(np.asarray(qpos_indices, dtype=np.int32) - 1, 0)
             self.data.qvel[dof_indices] = np.asarray(q_dot_values, dtype=np.float64)
 
         # Populate actuator ctrl array to keep MuJoCo `<position>` actuator targets synchronized
-        ctrl_arr = q_values if ctrl_targets is None else np.asarray(ctrl_targets, dtype=np.float64)
+        ctrl_arr = q_applied if ctrl_targets is None else np.asarray(ctrl_targets, dtype=np.float64)
         for idx, c_val in zip(qpos_indices, ctrl_arr):
             # In g1_with_revo_hands.xml, freejoint takes 7 qpos slots, so joint qpos_adr - 7 maps to actuator index
             act_idx = int(idx) - 7
@@ -390,15 +417,58 @@ class UnitreeG1Simulator:
 
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_comPos(self.model, self.data)
-        mujoco.mj_camlight(self.model, self.data)
         mujoco.mj_collision(self.model, self.data)
 
+        # Runtime actuator-boundary penetration guard (catches PD-lag overshoot when enabled)
+        if (
+            enforce_collision_guard
+            and self._has_executed_upper_body_penetration()
+            and self._last_safe_q_values is not None
+            and self._last_safe_q_values.shape == q_applied.shape
+        ):
+            self.collision_interventions += 1
+            q_safe_prev = self._last_safe_q_values
+            for alpha in (0.6, 0.3, 0.0):
+                q_cand = (1.0 - alpha) * q_safe_prev + alpha * q_applied
+                self.data.qpos[:] = self._base_qpos
+                self.data.qpos[qpos_indices] = q_cand
+                self.data.qvel[:] = 0.0
+                for idx, c_val in zip(qpos_indices, q_cand):
+                    act_idx = int(idx) - 7
+                    if 0 <= act_idx < self.model.nu:
+                        self.data.ctrl[act_idx] = float(c_val)
+                mujoco.mj_kinematics(self.model, self.data)
+                mujoco.mj_comPos(self.model, self.data)
+                mujoco.mj_collision(self.model, self.data)
+                if not self._has_executed_upper_body_penetration() or alpha == 0.0:
+                    q_applied = q_cand
+                    break
+
+        if not self._has_executed_upper_body_penetration():
+            self._last_safe_q_values = q_applied.copy()
+
         self.last_force_telemetry = self._compute_hand_grip_forces(
-            q_values,
+            q_applied,
             left_grip_ratio=left_grip_ratio,
             right_grip_ratio=right_grip_ratio,
         )
         return self.last_force_telemetry
+
+    def warmup_renderer(self) -> None:
+        """Pre-compiles the MuJoCo offscreen GL context & shaders once at startup to eliminate first-frame spikes."""
+        if self._renderer is None:
+            self._renderer = mujoco.Renderer(
+                self.model,
+                height=self._internal_h,
+                width=self._internal_w,
+            )
+        mujoco.mj_camlight(self.model, self.data)
+        self._renderer.update_scene(
+            self.data,
+            camera=self._camera,
+            scene_option=self._scene_option,
+        )
+        _ = self._renderer.render()
 
     def render_bgr(self) -> np.ndarray:
         """Renders the simulated humanoid to an OpenCV-ready BGR uint8 image."""
@@ -408,6 +478,7 @@ class UnitreeG1Simulator:
                 height=self._internal_h,
                 width=self._internal_w,
             )
+        mujoco.mj_camlight(self.model, self.data)
         self._renderer.update_scene(
             self.data,
             camera=self._camera,
@@ -426,6 +497,7 @@ class UnitreeG1Simulator:
         if self._ego_renderer is None:
             self._ego_renderer = mujoco.Renderer(self.model, height=eye_height, width=eye_width)
 
+        mujoco.mj_camlight(self.model, self.data)
         self._ego_renderer.update_scene(self.data, camera="ego_left_cam", scene_option=self._scene_option)
         left_rgb = self._ego_renderer.render()
         self._ego_renderer.update_scene(self.data, camera="ego_right_cam", scene_option=self._scene_option)

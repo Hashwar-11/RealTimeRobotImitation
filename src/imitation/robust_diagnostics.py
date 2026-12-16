@@ -50,6 +50,14 @@ class HandTrackingSummary:
     overlap_mean_landmark_jitter_m: float = 0.0
     overlap_valid_tracking_rate: float = 0.0
     unintended_neutral_resets: int = 0
+    left_in_frame_frames: int = 0
+    right_in_frame_frames: int = 0
+    left_out_of_frame_frames: int = 0
+    right_out_of_frame_frames: int = 0
+    left_in_frame_detection_rate: float = 0.0
+    right_in_frame_detection_rate: float = 0.0
+    left_fresh_detection_rate: float = 0.0
+    right_fresh_detection_rate: float = 0.0
 
     def to_dict(self) -> dict[str, float | int]:
         return asdict(self)
@@ -83,8 +91,11 @@ class RobotFeasibilitySummary:
     head_imitation_mode: str = "unsupported_no_neck_joints"
     mean_head_yaw_error_rad: float = 0.0
     unintended_neutral_resets: int = 0
+    ik_failure_count: int = 0
+    ik_failure_cause_counts: dict[str, int] = field(default_factory=dict)
+    ik_failure_samples: list[dict[str, object]] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, float | int | bool | str]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -104,6 +115,12 @@ class HandTrackingDiagnostics:
         self._loss_frames = 0
         self._left_present_frames = 0
         self._right_present_frames = 0
+        self._left_fresh_frames = 0
+        self._right_fresh_frames = 0
+        self._left_in_frame_frames = 0
+        self._right_in_frame_frames = 0
+        self._left_det_in_frame = 0
+        self._right_det_in_frame = 0
         self._lm_conf_samples: list[float] = []
         self._min_lm_conf = 1.0
         self._palm_disc_count = 0
@@ -223,6 +240,22 @@ class HandTrackingDiagnostics:
             ):
                 self._overlap_valid_frames += 1
 
+        if obs.left_hand is not None and getattr(obs.left_hand, "is_fresh", True):
+            self._left_fresh_frames += 1
+        if obs.right_hand is not None and getattr(obs.right_hand, "is_fresh", True):
+            self._right_fresh_frames += 1
+
+        l_in = bool(getattr(obs, "left_hand_in_frame", False))
+        r_in = bool(getattr(obs, "right_hand_in_frame", False))
+        if l_in:
+            self._left_in_frame_frames += 1
+            if obs.left_hand is not None:
+                self._left_det_in_frame += 1
+        if r_in:
+            self._right_in_frame_frames += 1
+            if obs.right_hand is not None:
+                self._right_det_in_frame += 1
+
         self._update_single_hand("left", obs.left_hand, obs.timestamp, overlap_active)
         self._update_single_hand("right", obs.right_hand, obs.timestamp, overlap_active)
 
@@ -258,6 +291,18 @@ class HandTrackingDiagnostics:
             overlap_valid_tracking_rate=(
                 float(self._overlap_valid_frames) / ov_n if self._overlap_frames > 0 else 1.0
             ),
+            left_in_frame_frames=self._left_in_frame_frames,
+            right_in_frame_frames=self._right_in_frame_frames,
+            left_out_of_frame_frames=max(0, self._total_frames - self._left_in_frame_frames),
+            right_out_of_frame_frames=max(0, self._total_frames - self._right_in_frame_frames),
+            left_in_frame_detection_rate=(
+                float(self._left_det_in_frame) / self._left_in_frame_frames if self._left_in_frame_frames > 0 else 0.0
+            ),
+            right_in_frame_detection_rate=(
+                float(self._right_det_in_frame) / self._right_in_frame_frames if self._right_in_frame_frames > 0 else 0.0
+            ),
+            left_fresh_detection_rate=float(self._left_fresh_frames) / n,
+            right_fresh_detection_rate=float(self._right_fresh_frames) / n,
         )
 
 
@@ -288,6 +333,9 @@ class RobotFeasibilityDiagnostics:
         self._head_actuated = False
         self._head_mode = "unsupported_no_neck_joints"
         self._unintended_neutral_resets = 0
+        self._ik_failure_count = 0
+        self._ik_failure_causes: dict[str, int] = {}
+        self._ik_failure_samples: list[dict[str, object]] = []
 
     def update(self, ret: RetargetResult) -> None:
         self._total_frames += 1
@@ -340,6 +388,12 @@ class RobotFeasibilityDiagnostics:
             (int(l_st.unintended_neutral_resets) if l_st is not None else 0)
             + (int(r_st.unintended_neutral_resets) if r_st is not None else 0)
         )
+        for rec in getattr(feas, "ik_failure_records", []) or []:
+            self._ik_failure_count += 1
+            c_key = str(getattr(rec, "failure_cause", "unknown"))
+            self._ik_failure_causes[c_key] = self._ik_failure_causes.get(c_key, 0) + 1
+            if len(self._ik_failure_samples) < 25:
+                self._ik_failure_samples.append(asdict(rec))
 
     def summary(self) -> RobotFeasibilitySummary:
         n = max(self._total_frames, 1)
@@ -378,4 +432,7 @@ class RobotFeasibilityDiagnostics:
                 float(np.mean(self._head_yaw_errors_rad)) if self._head_yaw_errors_rad else 0.0
             ),
             unintended_neutral_resets=int(self._unintended_neutral_resets),
+            ik_failure_count=int(self._ik_failure_count),
+            ik_failure_cause_counts=dict(self._ik_failure_causes),
+            ik_failure_samples=list(self._ik_failure_samples),
         )

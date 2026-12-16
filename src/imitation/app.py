@@ -11,6 +11,7 @@ import argparse
 from datetime import datetime
 import os
 from pathlib import Path
+import queue
 import threading
 import time
 import cv2
@@ -76,6 +77,50 @@ DEFAULT_HAND_MODEL = PROJECT_ROOT / "assets" / "models" / "hand_landmarker.task"
 def should_render_visuals(headless: bool, output_video: Path | None) -> bool:
     """Returns True only when a live display window or video export actually requires rendered frames."""
     return (not bool(headless)) or (output_video is not None)
+
+
+class _AsyncVideoWriter:
+    """Non-blocking background MP4 writer so disk encoding does not stall real-time control loops."""
+
+    def __init__(self, path: Path, fps: float, frame_size: tuple[int, int]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        self._writer = cv2.VideoWriter(str(path), fourcc, float(fps), frame_size)
+        self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=4)
+        self._stopped = False
+        self.dropped_writes = 0
+        self._thread = threading.Thread(target=self._loop, name="async_mp4_writer", daemon=True)
+        self._thread.start()
+
+    def write(self, frame: np.ndarray) -> None:
+        if self._stopped:
+            return
+        try:
+            self._queue.put_nowait(frame.copy())
+        except queue.Full:
+            self.dropped_writes += 1
+
+    def _loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                break
+            self._writer.write(item)
+
+    def release(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            self._queue.put(None, timeout=0.5)
+        except queue.Full:
+            try:
+                _ = self._queue.get_nowait()
+                self._queue.put_nowait(None)
+            except Exception:  # noqa: BLE001
+                pass
+        self._thread.join(timeout=2.0)
+        self._writer.release()
 
 
 class _LatestCameraReader:
@@ -193,6 +238,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-async-hands",
         action="store_true",
         help="Disable asynchronous HandLandmarker worker on live camera streams.",
+    )
+    parser.add_argument(
+        "--render-stride",
+        type=int,
+        default=0,
+        help="Refresh MuJoCo offscreen render every N frames (0 = auto: 2 for live streams, 1 for offline).",
     )
     parser.add_argument(
         "--no-mirror-robot",
@@ -879,6 +930,7 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"Could not open webcam or video source: {src}")
 
         if is_live_stream:
+            cv2.setNumThreads(1)
             if args.video is None:
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
@@ -897,6 +949,11 @@ def main(argv: list[str] | None = None) -> int:
             async_hands=(is_live_stream and not args.no_async_hands),
         )
 
+    needs_render = should_render_visuals(args.headless, args.output_video)
+    render_stride = int(args.render_stride) if int(args.render_stride) > 0 else (2 if is_live_stream else 1)
+    if needs_render:
+        sim.warmup_renderer()
+
     recorder: TrajectoryRecorder | None = (
         TrajectoryRecorder(
             joint_names=retargeter.joint_names,
@@ -906,7 +963,8 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
     is_recording = recorder is not None
-    video_writer: cv2.VideoWriter | None = None
+    video_writer: _AsyncVideoWriter | None = None
+    cached_robot_bgr: np.ndarray | None = None
 
     window_name = "Real-Time Synchronous Humanoid Mimicking (Revo 5-Finger)"
     frame_idx = 0
@@ -1079,11 +1137,13 @@ def main(argv: list[str] | None = None) -> int:
                 pelvis_xy_offset=retarget_res.pelvis_xy_offset,
                 left_grip_ratio=retarget_res.left_grip_ratio,
                 right_grip_ratio=retarget_res.right_grip_ratio,
+                enforce_collision_guard=True,
             )
-            needs_render = should_render_visuals(args.headless, args.output_video)
             robot_bgr: np.ndarray | None = None
             if needs_render:
-                robot_bgr = sim.render_bgr()
+                if (frame_idx % render_stride == 0) or (cached_robot_bgr is None):
+                    cached_robot_bgr = sim.render_bgr()
+                robot_bgr = cached_robot_bgr
                 if show_ego_pip and (frame_idx % 3 == 0 or cached_stereo_ego is None):
                     cached_stereo_ego = sim.render_binocular_ego_bgr()
             t_sim = time.perf_counter()
@@ -1207,10 +1267,8 @@ def main(argv: list[str] | None = None) -> int:
 
                 if args.output_video is not None:
                     if video_writer is None:
-                        args.output_video.parent.mkdir(parents=True, exist_ok=True)
-                        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
                         h_out, w_out = composed.shape[:2]
-                        video_writer = cv2.VideoWriter(str(args.output_video), fourcc, 30.0, (w_out, h_out))
+                        video_writer = _AsyncVideoWriter(args.output_video, 30.0, (w_out, h_out))
                     video_writer.write(composed)
 
                 if not args.headless:

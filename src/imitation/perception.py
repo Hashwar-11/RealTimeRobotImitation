@@ -6,6 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 import threading
+import time
 import numpy as np
 import cv2
 import mediapipe as mp
@@ -132,6 +133,9 @@ class PerceptionResult:
     left_hand_recovery_time_s: float = 0.0
     right_hand_recovery_time_s: float = 0.0
     head_orientation: HeadOrientationEstimate | None = None
+    left_hand_in_frame: bool = False
+    right_hand_in_frame: bool = False
+    hand_result_age_s: float = 0.0
 
 
 def estimate_head_orientation(
@@ -903,6 +907,7 @@ class _AsyncHandWorker:
         self._latest_result: object | None = None
         self._latest_result_ts_ms: int = -1
         self._last_consumed_ts_ms: int = -1
+        self.last_infer_ms: float = 0.0
         self.error: str | None = None
 
         self._thread = threading.Thread(target=self._loop, name="async_hand_mp", daemon=True)
@@ -932,8 +937,10 @@ class _AsyncHandWorker:
             if self._stopped or rgb is None or ts_ms <= last_ran_ts:
                 continue
             try:
+                t_inf0 = time.perf_counter()
                 mp_hand_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 res = self._hand_landmarker.detect_for_video(mp_hand_image, ts_ms)
+                self.last_infer_ms = (time.perf_counter() - t_inf0) * 1000.0
                 last_ran_ts = ts_ms
                 with self._lock:
                     if ts_ms > self._latest_result_ts_ms:
@@ -976,7 +983,7 @@ class PoseHandTracker:
         hand_model_path: str | Path,
         *,
         min_pose_confidence: float = 0.5,
-        min_hand_confidence: float = 0.4,
+        min_hand_confidence: float = 0.28,
         visibility_threshold: float = 0.50,
         enable_hands: bool = True,
         hand_stride: int = 2,
@@ -1002,6 +1009,10 @@ class PoseHandTracker:
         self._last_timestamp_ms = -1
         self._last_t_sec: float | None = None
         self._frame_count = 0
+        self.last_preprocess_ms: float = 0.0
+        self.last_pose_infer_ms: float = 0.0
+        self.last_hand_infer_ms: float = 0.0
+        self.last_stabilize_ms: float = 0.0
         self._async_hand_worker: _AsyncHandWorker | None = None
         self._hand_executor: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="hand_mp")
@@ -1040,7 +1051,7 @@ class PoseHandTracker:
                 num_hands=2,
                 min_hand_detection_confidence=min_hand_confidence,
                 min_hand_presence_confidence=min_hand_confidence,
-                min_tracking_confidence=min_hand_confidence,
+                min_tracking_confidence=min(min_hand_confidence, 0.25),
             )
             self._hand_landmarker = mp_vision.HandLandmarker.create_from_options(hand_options)
             if self.async_hands:
@@ -1158,45 +1169,73 @@ class PoseHandTracker:
         self._last_t_sec = t_sec
         self._frame_count += 1
 
+        t_pre0 = time.perf_counter()
         h, w = bgr_frame.shape[:2]
-        if w > self.inference_width:
-            new_h = max(int(round(h * (self.inference_width / w))), 1)
-            small_bgr = cv2.resize(bgr_frame, (self.inference_width, new_h), interpolation=cv2.INTER_LINEAR)
-        else:
-            small_bgr = bgr_frame
-
-        rgb_small = np.ascontiguousarray(cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB))
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
-
-        # Decouple hand detection from pose_detected / wrist_vis gating so hands remain detectable
-        # even when pose temporarily fails or wrists are near frame borders.
         async_worker = getattr(self, "_async_hand_worker", None)
         run_hands_this_frame = (
             self._hand_landmarker is not None
             and ((self._frame_count - 1) % self.hand_stride == 0)
         )
 
-        hand_future: Future | None = None
-        hand_res_sync = None
-        if run_hands_this_frame and self._hand_landmarker is not None:
+        # Single BGR->RGB conversion path when running hands at >= pose resolution
+        rgb_hand: np.ndarray | None = None
+        if run_hands_this_frame and self._hand_landmarker is not None and self.hand_inference_width >= self.inference_width:
             if w > self.hand_inference_width:
                 hand_h = max(int(round(h * (self.hand_inference_width / w))), 1)
                 hand_bgr = cv2.resize(bgr_frame, (self.hand_inference_width, hand_h), interpolation=cv2.INTER_LINEAR)
             else:
                 hand_bgr = bgr_frame
-            rgb_hand = np.ascontiguousarray(cv2.cvtColor(hand_bgr, cv2.COLOR_BGR2RGB))
+            rgb_hand = cv2.cvtColor(hand_bgr, cv2.COLOR_BGR2RGB)
+            if not rgb_hand.flags["C_CONTIGUOUS"]:
+                rgb_hand = np.ascontiguousarray(rgb_hand)
+            if rgb_hand.shape[1] > self.inference_width:
+                new_h = max(int(round(rgb_hand.shape[0] * (self.inference_width / rgb_hand.shape[1]))), 1)
+                rgb_small = cv2.resize(rgb_hand, (self.inference_width, new_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                rgb_small = rgb_hand
+        else:
+            if w > self.inference_width:
+                new_h = max(int(round(h * (self.inference_width / w))), 1)
+                small_bgr = cv2.resize(bgr_frame, (self.inference_width, new_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                small_bgr = bgr_frame
+            rgb_small = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
+        if not rgb_small.flags["C_CONTIGUOUS"]:
+            rgb_small = np.ascontiguousarray(rgb_small)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
+
+        hand_future: Future | None = None
+        hand_res_sync = None
+        sync_hand_ms = 0.0
+        if run_hands_this_frame and self._hand_landmarker is not None:
+            if rgb_hand is None:
+                if w > self.hand_inference_width:
+                    hand_h = max(int(round(h * (self.hand_inference_width / w))), 1)
+                    hand_bgr = cv2.resize(bgr_frame, (self.hand_inference_width, hand_h), interpolation=cv2.INTER_LINEAR)
+                else:
+                    hand_bgr = bgr_frame
+                rgb_hand = cv2.cvtColor(hand_bgr, cv2.COLOR_BGR2RGB)
+                if not rgb_hand.flags["C_CONTIGUOUS"]:
+                    rgb_hand = np.ascontiguousarray(rgb_hand)
             if async_worker is not None:
                 async_worker.submit(rgb_hand, ts_ms)
             else:
                 mp_hand_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_hand)
                 if self._hand_executor is not None:
-                    hand_future = self._hand_executor.submit(
-                        self._hand_landmarker.detect_for_video, mp_hand_image, ts_ms
-                    )
+                    def _timed_hand_call() -> tuple[object, float]:
+                        th0 = time.perf_counter()
+                        out = self._hand_landmarker.detect_for_video(mp_hand_image, ts_ms)  # type: ignore[union-attr]
+                        return out, (time.perf_counter() - th0) * 1000.0
+                    hand_future = self._hand_executor.submit(_timed_hand_call)
                 else:
+                    th0 = time.perf_counter()
                     hand_res_sync = self._hand_landmarker.detect_for_video(mp_hand_image, ts_ms)
+                    sync_hand_ms = (time.perf_counter() - th0) * 1000.0
 
+        self.last_preprocess_ms = (time.perf_counter() - t_pre0) * 1000.0
+        t_pose0 = time.perf_counter()
         pose_res = self._pose_landmarker.detect_for_video(mp_image, ts_ms)
+        self.last_pose_infer_ms = (time.perf_counter() - t_pose0) * 1000.0
 
         pose_detected = bool(pose_res.pose_landmarks and pose_res.pose_world_landmarks)
         pose_2d: np.ndarray | None = None
@@ -1206,6 +1245,8 @@ class PoseHandTracker:
         occlusion_warning = not pose_detected
         rejected_joints: list[int] = []
 
+        t_stab0 = time.perf_counter()
+        raw_2d: np.ndarray | None = None
         if pose_detected:
             lm_2d = pose_res.pose_landmarks[0]
             lm_3d = pose_res.pose_world_landmarks[0]
@@ -1288,14 +1329,20 @@ class PoseHandTracker:
         hand_result_evaluated = False
         hand_obs_t_sec = t_sec
 
+        self.last_hand_infer_ms = 0.0
         if async_worker is not None:
             hand_res, res_t_sec = async_worker.poll_latest(t_sec)
             if hand_res is not None:
                 hand_result_evaluated = True
+                self.last_hand_infer_ms = float(async_worker.last_infer_ms)
                 if res_t_sec is not None:
                     hand_obs_t_sec = res_t_sec
         elif run_hands_this_frame and self._hand_landmarker is not None:
-            hand_res = hand_future.result() if hand_future is not None else hand_res_sync
+            if hand_future is not None:
+                hand_res, sync_hand_ms = hand_future.result()
+            else:
+                hand_res = hand_res_sync
+            self.last_hand_infer_ms = float(sync_hand_ms)
             hand_result_evaluated = True
         else:
             hand_res = None
@@ -1423,6 +1470,33 @@ class PoseHandTracker:
             and pose_vis is not None
             and min(float(pose_vis[LEFT_SHOULDER]), float(pose_vis[RIGHT_SHOULDER])) >= 0.45
         )
+        left_in_frame = bool(
+            (detected_left is not None and 0.02 <= float(detected_left.landmarks_2d[HAND_WRIST, 0]) <= 0.98 and 0.02 <= float(detected_left.landmarks_2d[HAND_WRIST, 1]) <= 0.98)
+            or (
+                pose_detected
+                and raw_2d is not None
+                and raw_conf is not None
+                and 0.03 <= float(raw_2d[LEFT_WRIST, 0]) <= 0.97
+                and 0.03 <= float(raw_2d[LEFT_WRIST, 1]) <= 0.95
+                and float(raw_conf[LEFT_WRIST]) >= 0.30
+            )
+        )
+        right_in_frame = bool(
+            (detected_right is not None and 0.02 <= float(detected_right.landmarks_2d[HAND_WRIST, 0]) <= 0.98 and 0.02 <= float(detected_right.landmarks_2d[HAND_WRIST, 1]) <= 0.98)
+            or (
+                pose_detected
+                and raw_2d is not None
+                and raw_conf is not None
+                and 0.03 <= float(raw_2d[RIGHT_WRIST, 0]) <= 0.97
+                and 0.03 <= float(raw_2d[RIGHT_WRIST, 1]) <= 0.95
+                and float(raw_conf[RIGHT_WRIST]) >= 0.30
+            )
+        )
+        hand_age_s = max(0.0, t_sec - hand_obs_t_sec) if hand_result_evaluated else max(
+            float(left_hand.hold_age_s) if left_hand is not None else 0.0,
+            float(right_hand.hold_age_s) if right_hand is not None else 0.0,
+        )
+        self.last_stabilize_ms = max(0.0, (time.perf_counter() - t_stab0) * 1000.0 - (self.last_hand_infer_ms if hand_future is not None else 0.0))
 
         return PerceptionResult(
             pose_detected=pose_detected,
@@ -1445,4 +1519,7 @@ class PoseHandTracker:
             left_hand_recovery_time_s=self._left_stabilizer.last_recovery_time_s,
             right_hand_recovery_time_s=self._right_stabilizer.last_recovery_time_s,
             head_orientation=head_est,
+            left_hand_in_frame=left_in_frame,
+            right_hand_in_frame=right_in_frame,
+            hand_result_age_s=hand_age_s,
         )
