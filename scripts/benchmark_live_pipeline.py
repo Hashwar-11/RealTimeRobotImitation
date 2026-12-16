@@ -184,16 +184,21 @@ def _run_camera_benchmark(
     try:
         while (time.perf_counter() - t0_bench) < duration_s:
             s_cap0 = time.perf_counter()
+            mirrored = video_path is None
             if reader is not None:
                 ok, frame, cap_t = reader.read(timeout=0.5)
                 if not ok or frame is None:
                     continue
+                if mirrored:
+                    frame = cv2.flip(frame, 1)
             else:
                 # Pace recorded frames at camera cadence (~30 Hz) without disk decode jitter
                 now_p = time.perf_counter()
                 if now_p < next_sim_t:
                     time.sleep(next_sim_t - now_p)
                 cap_t = time.perf_counter()
+                if frames > 0 and (frames % len(loop_frames)) == 0:
+                    tracker._identity_tracker.reset()
                 frame = loop_frames[frames % len(loop_frames)]
                 next_sim_t = cap_t + (1.0 / 30.0)
             s_cap1 = time.perf_counter()
@@ -202,7 +207,7 @@ def _run_camera_benchmark(
 
             ts_ms = max(last_ts_ms + 1, int((s_cap1 - t0_bench) * 1000.0))
             last_ts_ms = ts_ms
-            obs = tracker.process(frame, ts_ms)
+            obs = tracker.process(frame, ts_ms, mirrored=mirrored)
             s_perc = time.perf_counter()
             st_pose.append(float(tracker.last_pose_infer_ms))
             st_hand.append(float(tracker.last_hand_infer_ms))
@@ -555,18 +560,93 @@ def run_phase5_scenarios() -> dict[str, object]:
     sim = UnitreeG1Simulator(SCENE_XML)
     out: dict[str, object] = {}
 
-    # 3. Left/Right independent movement
-    ret_ind = UnitreeG1Retargeter(sim.model, mirror_robot=False)
-    for w_i in range(15):
-        res_w = ret_ind.retarget(_make_synth_obs(w_i / 30.0, l_wrist_mp=np.array([0.18, -0.35, -0.38]), r_wrist_mp=np.array([-0.18, -0.15, -0.30]), l_curl=0.0, r_curl=0.10))
-    q_l0 = res_w.q_controlled[3:10].copy()
-    q_r0 = res_w.q_controlled[21:28].copy()
-    for i in range(20):
-        u = min(1.0, (i + 1) / 14.0)
-        res = ret_ind.retarget(_make_synth_obs((15 + i) / 30.0, l_wrist_mp=np.array([0.18, -0.35 - 0.12 * u, -0.38]), r_wrist_mp=np.array([-0.18, -0.15, -0.30]), l_curl=0.75 * u, r_curl=0.10))
+    # 3. Left/Right independent movement (explicit 5-case verification with mirror_robot=True)
+    ret_ind = UnitreeG1Retargeter(sim.model, mirror_robot=True)
+    l_base_el = np.array([0.24, -0.24, -0.18])
+    r_base_el = np.array([-0.24, -0.24, -0.18])
+    l_base_wr = np.array([0.18, -0.26, -0.36])
+    r_base_wr = np.array([-0.18, -0.26, -0.36])
+
+    def _run_ind_case(fn):
+        ret_ind.reset()
+        for w_i in range(12):
+            rw0 = ret_ind.retarget(
+                _make_synth_obs(
+                    w_i / 30.0,
+                    l_elbow_mp=l_base_el,
+                    r_elbow_mp=r_base_el,
+                    l_wrist_mp=l_base_wr,
+                    r_wrist_mp=r_base_wr,
+                    l_curl=0.10,
+                    r_curl=0.10,
+                )
+            )
+        ql0, qr0 = rw0.q_controlled[3:10].copy(), rw0.q_controlled[21:28].copy()
+        lh0, rh0 = rw0.q_controlled[10:21].copy(), rw0.q_controlled[28:39].copy()
+        res_c = rw0
+        for s_i in range(18):
+            u = min(1.0, (s_i + 1) / 14.0)
+            res_c = ret_ind.retarget(fn((12 + s_i) / 30.0, u))
+        return {
+            "left_arm_disp_rad": round(float(np.linalg.norm(res_c.q_controlled[3:10] - ql0)), 4),
+            "right_arm_disp_rad": round(float(np.linalg.norm(res_c.q_controlled[21:28] - qr0)), 4),
+            "left_hand_disp_rad": round(float(np.linalg.norm(res_c.q_controlled[10:21] - lh0)), 4),
+            "right_hand_disp_rad": round(float(np.linalg.norm(res_c.q_controlled[28:39] - rh0)), 4),
+            "left_shoulder_pitch_delta_rad": round(float(res_c.q_controlled[3] - ql0[0]), 4),
+            "right_shoulder_pitch_delta_rad": round(float(res_c.q_controlled[21] - qr0[0]), 4),
+        }
+
+    case_left_only = _run_ind_case(
+        lambda t, u: _make_synth_obs(
+            t,
+            l_elbow_mp=np.array([0.24, -0.32 - 0.14 * u, -0.26]),
+            r_elbow_mp=r_base_el,
+            l_wrist_mp=np.array([0.18, -0.26 - 0.24 * u, -0.44]),
+            r_wrist_mp=r_base_wr,
+            l_curl=0.10 + 0.70 * u,
+            r_curl=0.10,
+        )
+    )
+    case_right_only = _run_ind_case(
+        lambda t, u: _make_synth_obs(
+            t,
+            l_elbow_mp=l_base_el,
+            r_elbow_mp=np.array([-0.24, -0.32 - 0.14 * u, -0.26]),
+            l_wrist_mp=l_base_wr,
+            r_wrist_mp=np.array([-0.18, -0.26 - 0.24 * u, -0.44]),
+            l_curl=0.10,
+            r_curl=0.10 + 0.70 * u,
+        )
+    )
+    case_opposite = _run_ind_case(
+        lambda t, u: _make_synth_obs(
+            t,
+            l_elbow_mp=np.array([0.24, -0.24 - 0.18 * u, -0.18]),
+            r_elbow_mp=np.array([-0.24, -0.24 + 0.16 * u, -0.10]),
+            l_wrist_mp=np.array([0.18, -0.26 - 0.24 * u, -0.38]),
+            r_wrist_mp=np.array([-0.18, -0.26 + 0.22 * u, -0.16]),
+            l_curl=0.10 + 0.65 * u,
+            r_curl=0.10,
+        )
+    )
+    case_cross = _run_ind_case(
+        lambda t, u: _make_synth_obs(
+            t,
+            l_elbow_mp=l_base_el,
+            r_elbow_mp=r_base_el,
+            l_wrist_mp=np.array([0.18 - 0.28 * u, -0.28, -0.38]),
+            r_wrist_mp=np.array([-0.18 + 0.28 * u, -0.28, -0.34]),
+            l_curl=0.25,
+            r_curl=0.25,
+        )
+    )
     out["left_right_independent"] = {
-        "left_arm_moved_rad": round(float(np.linalg.norm(res.q_controlled[3:10] - q_l0)), 4),
-        "right_arm_isolation_drift_rad": round(float(np.linalg.norm(res.q_controlled[21:28] - q_r0)), 4),
+        "left_arm_moved_rad": case_left_only["left_arm_disp_rad"],
+        "right_arm_isolation_drift_rad": case_left_only["right_arm_disp_rad"],
+        "left_only": case_left_only,
+        "right_only": case_right_only,
+        "opposite_directions": case_opposite,
+        "crossing_hands": case_cross,
     }
 
     # 4. Heart gesture formation & release

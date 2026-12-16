@@ -1,0 +1,29 @@
+# Voice Input, VAD, Speech Recognition & Parsing Configuration
+# Hardware target: Intel Core i7-6650U (2C/4T CPU), 8 GB RAM, ALSA hw:0,0 mic
+
+sample_rate_hz: 16000
+channels: 1
+chunk_duration_ms: 30
+device: null
+listening_mode: push_to_talk
+max_queue_chunks: 64
+
+vad_backend: energy_spectral
+vad_energy_threshold: 0.015
+vad_min_speech_ms: 250
+vad_silence_hangover_ms: 450
+vad_max_utterance_s: 8.0
+silero_model_path: null
+
+stt_backend: faster_whisper
+stt_model_size: tiny.en
+stt_device: cpu
+stt_compute_type: int8
+stt_language: en
+stt_local_files_only: true
+stt_download_root: null
+stt_cpu_threads: 2
+
+min_transcription_confidence: 0.65
+min_parse_confidence: 0.70
+has_actuated_head: false

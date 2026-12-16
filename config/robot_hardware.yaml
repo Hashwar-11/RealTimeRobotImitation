@@ -1,0 +1,12 @@
+# Phase 9 Physical Unitree G1 Hardware Safety Configuration (DISABLED BY DEFAULT)
+backend: "unitree_g1_hardware"
+allow_physical_motion: false
+operator_confirmed: false
+sdk_package: "unitree_sdk2py"
+network_interface: "eth0"
+command_timeout_s: 0.25
+watchdog_timeout_s: 0.50
+max_joint_velocity_rad_s: 1.50
+max_joint_step_rad: 0.08
+require_physical_estop_ready: true
+notes: "Never enable allow_physical_motion until unitree_sdk2py, DDS topics, calibration, and physical E-Stop are validated through Stages 1-9."

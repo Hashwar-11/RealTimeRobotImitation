@@ -129,6 +129,7 @@ class PerceptionResult:
     hand_overlap_iou: float = 0.0
     hand_identity_ambiguous: bool = False
     hand_identity_switch_event: bool = False
+    hand_handedness_override_event: bool = False
     ambiguous_hand_count: int = 0
     left_hand_recovery_time_s: float = 0.0
     right_hand_recovery_time_s: float = 0.0
@@ -382,26 +383,32 @@ class _IdentityAssignmentResult:
     identity_ambiguous: bool = False
     ambiguous_count: int = 0
     identity_switch_event: bool = False
+    handedness_override_event: bool = False
 
 
 class _HandIdentityTracker:
     """Persistent left/right hand identity tracker using temporal continuity, pose wrists, and handedness.
 
     Resolves 1 or 2 detected hands jointly (never assigning two detections to the same side),
-    discounts unreliable MediaPipe handedness during hand-to-hand overlap, and explicitly detects
-    ambiguous identity rather than forcing an unsupported left/right label.
+    discounts unreliable MediaPipe handedness during hand-to-hand overlap, filters far background
+    distractor hands via pose wrist gating, and explicitly detects ambiguous identity or unsafe
+    track swaps rather than silently exchanging anatomical labels.
     """
 
     MAX_TRACK_AGE_S = 0.60
     OVERLAP_IOU_THRESHOLD = 0.12
     OVERLAP_WRIST_DIST_THRESHOLD = 0.085
     AMBIGUITY_MARGIN = 0.055
+    MAX_POSE_WRIST_ASSOC_DIST = 0.24
+    SWAP_GUARD_MARGIN = 0.06
 
     def __init__(self) -> None:
         self._tracks: dict[str, dict[str, object]] = {}
+        self._last_assigned: dict[str, tuple[np.ndarray, float]] = {}
 
     def reset(self) -> None:
         self._tracks.clear()
+        self._last_assigned.clear()
 
     def _predict_track_xy(self, side: str, t_sec: float) -> tuple[np.ndarray | None, float]:
         tr = self._tracks.get(side)
@@ -434,6 +441,32 @@ class _HandIdentityTracker:
             return "right" if lbl == "left" else "left"
         return lbl
 
+    @staticmethod
+    def _filter_pose_outliers(
+        candidates: list[_RawHandCandidate],
+        pose_2d: np.ndarray | None,
+        pose_vis: np.ndarray | None,
+    ) -> list[_RawHandCandidate]:
+        """Drops background/distractor hand detections far from both visible pose wrists."""
+        if (
+            pose_2d is None
+            or pose_vis is None
+            or float(pose_vis[LEFT_WRIST]) < 0.40
+            or float(pose_vis[RIGHT_WRIST]) < 0.40
+        ):
+            return candidates
+        l_w = pose_2d[LEFT_WRIST, :2]
+        r_w = pose_2d[RIGHT_WRIST, :2]
+        kept: list[_RawHandCandidate] = []
+        for cand in candidates:
+            d_min = min(
+                float(np.linalg.norm(cand.wrist_xy - l_w)),
+                float(np.linalg.norm(cand.wrist_xy - r_w)),
+            )
+            if d_min <= _HandIdentityTracker.MAX_POSE_WRIST_ASSOC_DIST:
+                kept.append(cand)
+        return kept
+
     def _candidate_side_cost(
         self,
         cand: _RawHandCandidate,
@@ -451,7 +484,7 @@ class _HandIdentityTracker:
         pred_xy, freshness = self._predict_track_xy(side, t_sec)
         if pred_xy is not None:
             d_track = float(np.linalg.norm(cand.wrist_xy - pred_xy))
-            cost += (1.15 if hands_overlapping else 0.90) * freshness * min(d_track, 0.60)
+            cost += (1.25 if hands_overlapping else 1.05) * freshness * min(d_track, 0.60)
         else:
             # Small prior penalty for assigning to an untracked side when the other side is tracked
             other_side = "right" if side == "left" else "left"
@@ -469,15 +502,24 @@ class _HandIdentityTracker:
             l_w = pose_2d[LEFT_WRIST, :2]
             r_w = pose_2d[RIGHT_WRIST, :2]
             wrist_sep = float(np.linalg.norm(l_w - r_w))
-            if wrist_sep > 0.04:
+            if wrist_sep > 0.035:
                 target_w = l_w if side == "left" else r_w
                 d_pose = float(np.linalg.norm(cand.wrist_xy - target_w))
-                pose_w = 0.85 * float(np.clip((wrist_sep - 0.04) / 0.12, 0.25, 1.0))
+                pose_w = 1.45 * float(np.clip((wrist_sep - 0.035) / 0.10, 0.35, 1.0))
                 cost += pose_w * min(d_pose, 0.60)
+        elif pose_2d is not None and pose_vis is not None:
+            side_idx = LEFT_WRIST if side == "left" else RIGHT_WRIST
+            other_idx = RIGHT_WRIST if side == "left" else LEFT_WRIST
+            if float(pose_vis[side_idx]) >= 0.35:
+                cost += 0.75 * min(float(np.linalg.norm(cand.wrist_xy - pose_2d[side_idx, :2])), 0.60)
+            elif float(pose_vis[other_idx]) >= 0.35:
+                d_other = float(np.linalg.norm(cand.wrist_xy - pose_2d[other_idx, :2]))
+                if d_other < 0.08:
+                    cost += 0.35 * (0.08 - d_other) / 0.08
 
-        # 3. MediaPipe handedness classifier (heavily discounted during overlap)
+        # 3. MediaPipe handedness classifier (discounted so spatial+temporal alignment dominates)
         mp_side = self._mp_expected_side(cand.raw_label, mirrored)
-        mp_weight = (0.08 if hands_overlapping else 0.26) * float(np.clip(cand.score, 0.0, 1.0))
+        mp_weight = (0.05 if hands_overlapping else 0.14) * float(np.clip(cand.score, 0.0, 1.0))
         if mp_side != side:
             cost += mp_weight
 
@@ -492,11 +534,22 @@ class _HandIdentityTracker:
         mirrored: bool,
     ) -> _IdentityAssignmentResult:
         res = _IdentityAssignmentResult()
-        if not candidates:
+        filtered = self._filter_pose_outliers(candidates, pose_2d, pose_vis)
+        if not filtered:
             return res
 
         # Keep top-2 highest-scoring detections if more than 2 ever arrive
-        cands = sorted(candidates, key=lambda c: c.score, reverse=True)[:2]
+        cands = sorted(filtered, key=lambda c: c.score, reverse=True)[:2]
+
+        pose_both_ok = (
+            pose_2d is not None
+            and pose_vis is not None
+            and float(pose_vis[LEFT_WRIST]) >= 0.35
+            and float(pose_vis[RIGHT_WRIST]) >= 0.35
+        )
+        l_pose_w = pose_2d[LEFT_WRIST, :2] if pose_both_ok else None
+        r_pose_w = pose_2d[RIGHT_WRIST, :2] if pose_both_ok else None
+        pose_wrist_sep = float(np.linalg.norm(l_pose_w - r_pose_w)) if (l_pose_w is not None and r_pose_w is not None) else 0.0
 
         if len(cands) == 2:
             iou = _bbox_iou(cands[0].bbox_2d, cands[1].bbox_2d)
@@ -538,27 +591,49 @@ class _HandIdentityTracker:
             else:
                 left_c, right_c = cands[1], cands[0]
 
+            # Silent-swap guard: prevent sudden mutual identity exchange without pose corroboration
+            if "left" in self._last_assigned and "right" in self._last_assigned:
+                prev_l, t_l = self._last_assigned["left"]
+                prev_r, t_r = self._last_assigned["right"]
+                if 0.0 <= (t_sec - t_l) <= 0.35 and 0.0 <= (t_sec - t_r) <= 0.35:
+                    direct_d = float(np.linalg.norm(left_c.wrist_xy - prev_l) + np.linalg.norm(right_c.wrist_xy - prev_r))
+                    swapped_d = float(np.linalg.norm(left_c.wrist_xy - prev_r) + np.linalg.norm(right_c.wrist_xy - prev_l))
+                    if swapped_d + self.SWAP_GUARD_MARGIN < direct_d:
+                        pose_corrob = False
+                        if pose_both_ok and l_pose_w is not None and r_pose_w is not None and pose_wrist_sep > 0.06:
+                            p_dir = float(np.linalg.norm(left_c.wrist_xy - l_pose_w) + np.linalg.norm(right_c.wrist_xy - r_pose_w))
+                            p_swp = float(np.linalg.norm(left_c.wrist_xy - r_pose_w) + np.linalg.norm(right_c.wrist_xy - l_pose_w))
+                            pose_corrob = (p_dir + 0.05) < p_swp
+                        if not pose_corrob:
+                            res.identity_ambiguous = True
+                            res.ambiguous_count = 2
+                            res.identity_switch_event = False
+                            return res
+                        res.identity_switch_event = True
+
             id_conf = float(np.clip(margin / 0.25, 0.30, 1.0))
             res.left_cand = left_c
             res.right_cand = right_c
             res.left_identity_conf = id_conf
             res.right_identity_conf = id_conf
 
-            # Detect whether MediaPipe handedness disagreed with persistent resolved identity
+            # Track MediaPipe handedness disagreement separately from true anatomical identity switches
             mp_l = self._mp_expected_side(left_c.raw_label, mirrored)
             mp_r = self._mp_expected_side(right_c.raw_label, mirrored)
             if mp_l != "left" or mp_r != "right":
-                res.identity_switch_event = True
+                res.handedness_override_event = True
 
             if not res.hands_overlapping or id_conf >= 0.55:
                 self._update_track("left", left_c.wrist_xy, t_sec)
                 self._update_track("right", right_c.wrist_xy, t_sec)
+                self._last_assigned["left"] = (left_c.wrist_xy.copy(), float(t_sec))
+                self._last_assigned["right"] = (right_c.wrist_xy.copy(), float(t_sec))
             return res
 
         # Single candidate case
         cand = cands[0]
-        pred_l, fresh_l = self._predict_track_xy("left", t_sec)
-        pred_r, fresh_r = self._predict_track_xy("right", t_sec)
+        pred_l, _ = self._predict_track_xy("left", t_sec)
+        pred_r, _ = self._predict_track_xy("right", t_sec)
 
         # Check if 1 candidate sits right in the middle of two active overlapping tracks (complete occlusion!)
         if pred_l is not None and pred_r is not None:
@@ -570,6 +645,19 @@ class _HandIdentityTracker:
             ):
                 res.hands_overlapping = True
                 res.overlap_iou = max(res.overlap_iou, 0.50)
+                if abs(d_l - d_r) < 0.035:
+                    pose_sep_ok = (
+                        pose_both_ok
+                        and l_pose_w is not None
+                        and r_pose_w is not None
+                        and pose_wrist_sep > 0.06
+                        and abs(float(np.linalg.norm(cand.wrist_xy - l_pose_w)) - float(np.linalg.norm(cand.wrist_xy - r_pose_w))) >= 0.04
+                    )
+                    if not pose_sep_ok:
+                        res.identity_ambiguous = True
+                        res.ambiguous_count = 1
+                        res.identity_switch_event = False
+                        return res
 
         c_l = self._candidate_side_cost(
             cand, "left", t_sec=t_sec, pose_2d=pose_2d, pose_vis=pose_vis,
@@ -582,9 +670,6 @@ class _HandIdentityTracker:
         margin = abs(c_l - c_r)
 
         # Explicit ambiguity detection for 1-hand candidate:
-        # 1) Small cost margin between left and right, OR
-        # 2) Complete occlusion between two active tracks with weak handedness/pose disambiguation, OR
-        # 3) No pose/track context and MediaPipe handedness score is near chance (< 0.58)
         no_spatial_context = (pred_l is None and pred_r is None) and (
             pose_2d is None
             or pose_vis is None
@@ -597,10 +682,31 @@ class _HandIdentityTracker:
             return res
 
         chosen_side = "left" if c_l <= c_r else "right"
+        other_side = "right" if chosen_side == "left" else "left"
+
+        # 1-candidate silent-swap guard against recent prior tracks
+        if chosen_side in self._last_assigned and other_side in self._last_assigned:
+            prev_c, t_c = self._last_assigned[chosen_side]
+            prev_o, t_o = self._last_assigned[other_side]
+            if 0.0 <= (t_sec - t_c) <= 0.25 and 0.0 <= (t_sec - t_o) <= 0.25:
+                d_to_c = float(np.linalg.norm(cand.wrist_xy - prev_c))
+                d_to_o = float(np.linalg.norm(cand.wrist_xy - prev_o))
+                if d_to_o + self.SWAP_GUARD_MARGIN < d_to_c:
+                    pose_ok = False
+                    if pose_both_ok and l_pose_w is not None and r_pose_w is not None:
+                        w_c = l_pose_w if chosen_side == "left" else r_pose_w
+                        w_o = r_pose_w if chosen_side == "left" else l_pose_w
+                        pose_ok = (float(np.linalg.norm(cand.wrist_xy - w_c)) + 0.04) < float(np.linalg.norm(cand.wrist_xy - w_o))
+                    if not pose_ok:
+                        res.identity_ambiguous = True
+                        res.ambiguous_count = 1
+                        res.identity_switch_event = False
+                        return res
+
         id_conf = float(np.clip(margin / 0.22, 0.30, 1.0))
         mp_side = self._mp_expected_side(cand.raw_label, mirrored)
         if mp_side != chosen_side:
-            res.identity_switch_event = True
+            res.handedness_override_event = True
 
         if chosen_side == "left":
             res.left_cand = cand
@@ -611,6 +717,7 @@ class _HandIdentityTracker:
 
         if not res.hands_overlapping or id_conf >= 0.55:
             self._update_track(chosen_side, cand.wrist_xy, t_sec)
+            self._last_assigned[chosen_side] = (cand.wrist_xy.copy(), float(t_sec))
         return res
 
 
@@ -1515,6 +1622,7 @@ class PoseHandTracker:
             hand_overlap_iou=id_assign.overlap_iou,
             hand_identity_ambiguous=id_assign.identity_ambiguous,
             hand_identity_switch_event=id_assign.identity_switch_event,
+            hand_handedness_override_event=id_assign.handedness_override_event,
             ambiguous_hand_count=id_assign.ambiguous_count,
             left_hand_recovery_time_s=self._left_stabilizer.last_recovery_time_s,
             right_hand_recovery_time_s=self._right_stabilizer.last_recovery_time_s,

@@ -1,0 +1,9 @@
+# Phase 4 Camera Configuration (All distances in meters; zero invented webcam distortion claims)
+camera_name: "table_rgbd_cam"
+source_type: "mujoco_rgbd"
+width: 320
+height: 240
+units: "meters"
+monocular_webcam_device: 0
+monocular_metric_valid: false
+notes: "Simulated MuJoCo pinhole RGB-D camera uses exact MjModel/MjData intrinsics and extrinsics. Webcam RGB mode is strictly marked non-metric."

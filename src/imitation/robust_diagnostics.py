@@ -31,6 +31,7 @@ class HandTrackingSummary:
 
     total_frames: int = 0
     left_right_identity_switches: int = 0
+    handedness_override_events: int = 0
     ambiguous_identity_frames: int = 0
     ambiguous_identity_rate: float = 0.0
     hand_detection_loss_frames: int = 0
@@ -111,6 +112,7 @@ class HandTrackingDiagnostics:
     def reset(self) -> None:
         self._total_frames = 0
         self._identity_switches = 0
+        self._handedness_overrides = 0
         self._ambiguous_frames = 0
         self._loss_frames = 0
         self._left_present_frames = 0
@@ -136,6 +138,7 @@ class HandTrackingDiagnostics:
         self._prev_fingers: dict[str, np.ndarray | None] = {"left": None, "right": None}
         self._prev_pts_3d: dict[str, np.ndarray | None] = {"left": None, "right": None}
         self._prev_wrist_2d: dict[str, np.ndarray | None] = {"left": None, "right": None}
+        self._prev_fresh_wrist_2d: dict[str, tuple[np.ndarray, float] | None] = {"left": None, "right": None}
         self._occ_start_t: dict[str, float | None] = {"left": None, "right": None}
 
     def _update_single_hand(
@@ -208,26 +211,49 @@ class HandTrackingDiagnostics:
     def update(self, obs: PerceptionResult) -> None:
         self._total_frames += 1
 
-        if bool(getattr(obs, "hand_identity_switch_event", False)):
-            self._identity_switches += 1
-        if bool(getattr(obs, "hand_identity_ambiguous", False)):
+        if bool(getattr(obs, "hand_handedness_override_event", False)):
+            self._handedness_overrides += 1
+        is_ambig = bool(getattr(obs, "hand_identity_ambiguous", False))
+        if is_ambig:
             self._ambiguous_frames += 1
 
-        # Also detect an unflagged left/right track swap if left and right wrists instantaneously traded positions
+        # Count genuine identity switches separately from ambiguous frames
+        if not is_ambig:
+            explicit_switch = bool(getattr(obs, "hand_identity_switch_event", False))
+            if explicit_switch:
+                self._identity_switches += 1
+            elif (
+                obs.left_hand is not None
+                and obs.right_hand is not None
+                and getattr(obs.left_hand, "is_fresh", True)
+                and getattr(obs.right_hand, "is_fresh", True)
+                and not getattr(obs.left_hand, "identity_ambiguous", False)
+                and not getattr(obs.right_hand, "identity_ambiguous", False)
+                and self._prev_fresh_wrist_2d["left"] is not None
+                and self._prev_fresh_wrist_2d["right"] is not None
+            ):
+                prev_l, t_l = self._prev_fresh_wrist_2d["left"]
+                prev_r, t_r = self._prev_fresh_wrist_2d["right"]
+                if 0.0 <= (obs.timestamp - t_l) <= 0.35 and 0.0 <= (obs.timestamp - t_r) <= 0.35:
+                    cur_l = obs.left_hand.landmarks_2d[0, :2]
+                    cur_r = obs.right_hand.landmarks_2d[0, :2]
+                    direct_cost = float(np.linalg.norm(cur_l - prev_l) + np.linalg.norm(cur_r - prev_r))
+                    swapped_cost = float(np.linalg.norm(cur_l - prev_r) + np.linalg.norm(cur_r - prev_l))
+                    if swapped_cost + 0.08 < direct_cost:
+                        self._identity_switches += 1
+
         if (
             obs.left_hand is not None
-            and obs.right_hand is not None
-            and self._prev_wrist_2d["left"] is not None
-            and self._prev_wrist_2d["right"] is not None
+            and getattr(obs.left_hand, "is_fresh", True)
+            and not getattr(obs.left_hand, "identity_ambiguous", False)
         ):
-            cur_l = obs.left_hand.landmarks_2d[0, :2]
-            cur_r = obs.right_hand.landmarks_2d[0, :2]
-            prev_l = self._prev_wrist_2d["left"]
-            prev_r = self._prev_wrist_2d["right"]
-            direct_cost = float(np.linalg.norm(cur_l - prev_l) + np.linalg.norm(cur_r - prev_r))
-            swapped_cost = float(np.linalg.norm(cur_l - prev_r) + np.linalg.norm(cur_r - prev_l))
-            if swapped_cost + 0.08 < direct_cost and not bool(getattr(obs, "hand_identity_switch_event", False)):
-                self._identity_switches += 1
+            self._prev_fresh_wrist_2d["left"] = (obs.left_hand.landmarks_2d[0, :2].copy(), float(obs.timestamp))
+        if (
+            obs.right_hand is not None
+            and getattr(obs.right_hand, "is_fresh", True)
+            and not getattr(obs.right_hand, "identity_ambiguous", False)
+        ):
+            self._prev_fresh_wrist_2d["right"] = (obs.right_hand.landmarks_2d[0, :2].copy(), float(obs.timestamp))
 
         if obs.left_hand is None or obs.right_hand is None:
             self._loss_frames += 1
@@ -265,6 +291,7 @@ class HandTrackingDiagnostics:
         return HandTrackingSummary(
             total_frames=self._total_frames,
             left_right_identity_switches=self._identity_switches,
+            handedness_override_events=self._handedness_overrides,
             ambiguous_identity_frames=self._ambiguous_frames,
             ambiguous_identity_rate=float(self._ambiguous_frames) / n,
             hand_detection_loss_frames=self._loss_frames,

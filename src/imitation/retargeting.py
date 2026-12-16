@@ -2363,18 +2363,19 @@ class UnitreeG1Retargeter:
             )
         )
         desired_bimanual_wr_dist_m = hum_wr_sep_raw * avg_scale
-        bimanual_active = bool(both_arms_valid and desired_bimanual_wr_dist_m < 0.28 and l_overreach_m < 0.05 and r_overreach_m < 0.05)
+        bimanual_active = bool(both_arms_valid and desired_bimanual_wr_dist_m < 0.250 and l_overreach_m < 0.05 and r_overreach_m < 0.05)
         desired_rel_wr_vec = R_world_from_mp @ (pose_3d[l_wr_i] - pose_3d[r_wr_i])
         if swap_sides:
             desired_rel_wr_vec = np.diag([1.0, -1.0, 1.0]) @ desired_rel_wr_vec
         desired_rel_wr_vec = desired_rel_wr_vec * avg_scale
 
         if bimanual_active:
+            bi_w = 0.75 * float(np.clip((0.250 - desired_bimanual_wr_dist_m) / 0.020, 0.0, 1.0))
             p_mid = 0.5 * (p_l_wr_intended + p_r_wr_intended)
             p_l_bi = p_mid + 0.5 * desired_rel_wr_vec
             p_r_bi = p_mid - 0.5 * desired_rel_wr_vec
-            p_l_wr_intended = 0.25 * p_l_wr_intended + 0.75 * p_l_bi
-            p_r_wr_intended = 0.25 * p_r_wr_intended + 0.75 * p_r_bi
+            p_l_wr_intended = (1.0 - bi_w) * p_l_wr_intended + bi_w * p_l_bi
+            p_r_wr_intended = (1.0 - bi_w) * p_r_wr_intended + bi_w * p_r_bi
 
         p_l_el_target, p_l_wr_target, l_reach_excess, l_torso_avoid = self._project_arm_target_to_workspace(
             p_sh=p_l_sh,
