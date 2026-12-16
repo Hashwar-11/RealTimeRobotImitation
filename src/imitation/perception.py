@@ -98,6 +98,17 @@ class HandObservation:
 
 
 @dataclass
+class HeadOrientationEstimate:
+    """Estimated human head orientation `[yaw, pitch, roll]` in radians relative to torso frame."""
+
+    yaw_rad: float = 0.0
+    pitch_rad: float = 0.0
+    roll_rad: float = 0.0
+    confidence: float = 0.0
+    valid: bool = False
+
+
+@dataclass
 class PerceptionResult:
     """Structured perception interface exposing position, confidence, visibility, timestamp, validity, and 3D uncertainty."""
 
@@ -120,6 +131,77 @@ class PerceptionResult:
     ambiguous_hand_count: int = 0
     left_hand_recovery_time_s: float = 0.0
     right_hand_recovery_time_s: float = 0.0
+    head_orientation: HeadOrientationEstimate | None = None
+
+
+def estimate_head_orientation(
+    pose_3d: np.ndarray | None,
+    pose_2d: np.ndarray | None,
+    pose_vis: np.ndarray | None,
+) -> HeadOrientationEstimate:
+    """Estimates human head `[yaw, pitch, roll]` (rad) in the torso frame (+yaw = turn toward anatomical left)."""
+    if pose_3d is None or pose_3d.shape[0] < 13 or not np.all(np.isfinite(pose_3d[[NOSE, LEFT_EYE, RIGHT_EYE, LEFT_EAR, RIGHT_EAR, LEFT_SHOULDER, RIGHT_SHOULDER]])):
+        return HeadOrientationEstimate()
+
+    vis = pose_vis if pose_vis is not None else np.ones(33, dtype=np.float64)
+    l_side_conf = max(float(vis[LEFT_EAR]), float(vis[LEFT_EYE]))
+    r_side_conf = max(float(vis[RIGHT_EAR]), float(vis[RIGHT_EYE]))
+    sh_conf = min(float(vis[LEFT_SHOULDER]), float(vis[RIGHT_SHOULDER]))
+    conf = float(np.clip(min(float(vis[NOSE]), l_side_conf, r_side_conf, max(sh_conf, 0.35)), 0.0, 1.0))
+    if conf < 0.40:
+        return HeadOrientationEstimate(confidence=conf, valid=False)
+
+    # Torso basis [x_fwd, y_left, z_up] in MediaPipe world coordinates (Y-down, -Z forward)
+    gravity_up = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    y_raw = pose_3d[LEFT_SHOULDER] - pose_3d[RIGHT_SHOULDER]
+    y_norm = float(np.linalg.norm(y_raw))
+    if y_norm < 1e-4:
+        return HeadOrientationEstimate(confidence=conf, valid=False)
+    y_left_raw = y_raw / y_norm
+    x_raw = np.cross(y_left_raw, gravity_up)
+    x_norm = float(np.linalg.norm(x_raw))
+    x_fwd = (x_raw / x_norm) if x_norm > 1e-4 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    y_left = np.cross(gravity_up, x_fwd)
+    y_left = y_left / max(float(np.linalg.norm(y_left)), 1e-6)
+
+    # Use ears when reliable, else eyes as head center baseline
+    if min(float(vis[LEFT_EAR]), float(vis[RIGHT_EAR])) >= 0.35:
+        head_l_3d, head_r_3d = pose_3d[LEFT_EAR], pose_3d[RIGHT_EAR]
+        l_idx_2d, r_idx_2d = LEFT_EAR, RIGHT_EAR
+    else:
+        head_l_3d, head_r_3d = pose_3d[LEFT_EYE], pose_3d[RIGHT_EYE]
+        l_idx_2d, r_idx_2d = LEFT_EYE, RIGHT_EYE
+
+    head_mid_3d = 0.5 * (head_l_3d + head_r_3d)
+    nose_vec = pose_3d[NOSE] - head_mid_3d
+    n_fwd = float(np.dot(nose_vec, x_fwd))
+    n_left = float(np.dot(nose_vec, y_left))
+    n_up = float(np.dot(nose_vec, gravity_up))
+
+    yaw_3d = float(np.arctan2(n_left, max(n_fwd, 0.025)))
+    yaw_rad = yaw_3d
+    if pose_2d is not None and np.all(np.isfinite(pose_2d[[NOSE, l_idx_2d, r_idx_2d], :2])):
+        ear_dx = float(pose_2d[l_idx_2d, 0] - pose_2d[r_idx_2d, 0])
+        if abs(ear_dx) > 0.02:
+            mid_x = 0.5 * float(pose_2d[l_idx_2d, 0] + pose_2d[r_idx_2d, 0])
+            asym = float(np.clip((float(pose_2d[NOSE, 0]) - mid_x) / (0.5 * ear_dx), -0.95, 0.95))
+            yaw_2d = float(np.arcsin(asym))
+            yaw_rad = 0.40 * yaw_3d + 0.60 * yaw_2d
+
+    horiz = float(np.hypot(max(n_fwd, 0.02), n_left))
+    # BlazePose NOSE sits ~0.26 rad below the ear-line in neutral forward gaze
+    pitch_rad = float(np.arctan2(n_up, horiz)) + 0.26
+
+    eye_vec = pose_3d[LEFT_EYE] - pose_3d[RIGHT_EYE]
+    roll_rad = float(np.arctan2(float(np.dot(eye_vec, gravity_up)), max(float(np.dot(eye_vec, y_left)), 0.015)))
+
+    return HeadOrientationEstimate(
+        yaw_rad=float(np.clip(yaw_rad, -1.35, 1.35)),
+        pitch_rad=float(np.clip(pitch_rad, -0.85, 0.85)),
+        roll_rad=float(np.clip(roll_rad, -0.75, 0.75)),
+        confidence=conf,
+        valid=True,
+    )
 
 
 # Finger kinematic chains (MCP, PIP, DIP, TIP) for geometric validation & discontinuity checks
@@ -933,6 +1015,7 @@ class PoseHandTracker:
 
         self._pose_3d_filter = OneEuroFilter(min_cutoff=1.0, beta=0.35, d_cutoff=1.2)
         self._pose_2d_filter = OneEuroFilter(min_cutoff=1.3, beta=0.35, d_cutoff=1.2)
+        self._head_rpy_filter = OneEuroFilter(min_cutoff=1.4, beta=0.30, d_cutoff=1.2)
         self._last_valid_3d: np.ndarray | None = None
         self._pose_uncertainty_m = np.full(33, 0.02, dtype=np.float64)
 
@@ -1169,10 +1252,36 @@ class PoseHandTracker:
             )
             if np.any(pose_vis[list(key_arm_indices)] < self.visibility_threshold):
                 occlusion_warning = True
+
+            head_est = estimate_head_orientation(pose_3d, pose_2d, pose_vis)
+            if head_est.valid:
+                head_filter = getattr(self, "_head_rpy_filter", None)
+                if head_filter is None:
+                    head_filter = OneEuroFilter(min_cutoff=1.4, beta=0.30, d_cutoff=1.2)
+                    self._head_rpy_filter = head_filter
+                filt_rpy = head_filter.filter(
+                    np.array([head_est.yaw_rad, head_est.pitch_rad, head_est.roll_rad], dtype=np.float64),
+                    t_sec,
+                )
+                head_est = HeadOrientationEstimate(
+                    yaw_rad=float(filt_rpy[0]),
+                    pitch_rad=float(filt_rpy[1]),
+                    roll_rad=float(filt_rpy[2]),
+                    confidence=head_est.confidence,
+                    valid=True,
+                )
+            else:
+                head_filter = getattr(self, "_head_rpy_filter", None)
+                if head_filter is not None:
+                    head_filter.reset()
         else:
             self._pose_2d_filter.reset()
             self._pose_3d_filter.reset()
+            head_filter = getattr(self, "_head_rpy_filter", None)
+            if head_filter is not None:
+                head_filter.reset()
             self._last_valid_3d = None
+            head_est = None
 
         detected_left: HandObservation | None = None
         detected_right: HandObservation | None = None
@@ -1335,4 +1444,5 @@ class PoseHandTracker:
             ambiguous_hand_count=id_assign.ambiguous_count,
             left_hand_recovery_time_s=self._left_stabilizer.last_recovery_time_s,
             right_hand_recovery_time_s=self._right_stabilizer.last_recovery_time_s,
+            head_orientation=head_est,
         )

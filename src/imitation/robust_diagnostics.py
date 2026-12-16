@@ -49,6 +49,7 @@ class HandTrackingSummary:
     overlap_frames: int = 0
     overlap_mean_landmark_jitter_m: float = 0.0
     overlap_valid_tracking_rate: float = 0.0
+    unintended_neutral_resets: int = 0
 
     def to_dict(self) -> dict[str, float | int]:
         return asdict(self)
@@ -69,14 +70,21 @@ class RobotFeasibilitySummary:
     self_collision_events: int = 0
     hand_to_hand_collision_avoidance_events: int = 0
     torso_collision_avoidance_events: int = 0
+    finger_collision_avoidance_events: int = 0
     singularity_events: int = 0
     unreachable_target_frames: int = 0
     unreachable_target_frequency: float = 0.0
     achievable_pose_rate: float = 0.0
     mean_retargeting_adaptation_error_rad: float = 0.0
     max_retargeting_adaptation_error_rad: float = 0.0
+    mean_bimanual_wrist_pos_error_m: float = 0.0
+    mean_bimanual_wrist_ori_error_rad: float = 0.0
+    head_actuated: bool = False
+    head_imitation_mode: str = "unsupported_no_neck_joints"
+    mean_head_yaw_error_rad: float = 0.0
+    unintended_neutral_resets: int = 0
 
-    def to_dict(self) -> dict[str, float | int]:
+    def to_dict(self) -> dict[str, float | int | bool | str]:
         return asdict(self)
 
 
@@ -269,10 +277,17 @@ class RobotFeasibilityDiagnostics:
         self._self_col_events = 0
         self._h2h_avoid_events = 0
         self._torso_avoid_events = 0
+        self._finger_avoid_events = 0
         self._singularity_events = 0
         self._unreachable_frames = 0
         self._achievable_frames = 0
         self._adaptation_errors_rad: list[float] = []
+        self._bimanual_pos_errors_m: list[float] = []
+        self._bimanual_ori_errors_rad: list[float] = []
+        self._head_yaw_errors_rad: list[float] = []
+        self._head_actuated = False
+        self._head_mode = "unsupported_no_neck_joints"
+        self._unintended_neutral_resets = 0
 
     def update(self, ret: RetargetResult) -> None:
         self._total_frames += 1
@@ -302,6 +317,8 @@ class RobotFeasibilityDiagnostics:
             self._h2h_avoid_events += 1
         if feas.torso_collision_avoided:
             self._torso_avoid_events += 1
+        if getattr(feas, "finger_collision_avoided", False):
+            self._finger_avoid_events += 1
         if feas.left_arm_singularity or feas.right_arm_singularity:
             self._singularity_events += 1
         if not (feas.left_arm_reachable and feas.right_arm_reachable):
@@ -309,6 +326,20 @@ class RobotFeasibilityDiagnostics:
         if feas.pose_achievable:
             self._achievable_frames += 1
         self._adaptation_errors_rad.append(float(feas.total_adaptation_error_rad))
+        self._head_actuated = bool(getattr(feas, "head_actuated", False))
+        self._head_mode = str(getattr(feas, "head_imitation_mode", "unsupported_no_neck_joints"))
+        if getattr(ret, "head_target_rpy", None) is not None:
+            self._head_yaw_errors_rad.append(float(getattr(feas, "head_yaw_error_rad", 0.0)))
+        bi = getattr(ret, "bimanual", None)
+        if bi is not None and bi.bimanual_active:
+            self._bimanual_pos_errors_m.append(float(bi.relative_wrist_pos_error_m))
+            self._bimanual_ori_errors_rad.append(float(bi.relative_wrist_ori_error_rad))
+        l_st = getattr(ret, "left_hand_state", None)
+        r_st = getattr(ret, "right_hand_state", None)
+        self._unintended_neutral_resets = (
+            (int(l_st.unintended_neutral_resets) if l_st is not None else 0)
+            + (int(r_st.unintended_neutral_resets) if r_st is not None else 0)
+        )
 
     def summary(self) -> RobotFeasibilitySummary:
         n = max(self._total_frames, 1)
@@ -324,6 +355,7 @@ class RobotFeasibilityDiagnostics:
             self_collision_events=self._self_col_events,
             hand_to_hand_collision_avoidance_events=self._h2h_avoid_events,
             torso_collision_avoidance_events=self._torso_avoid_events,
+            finger_collision_avoidance_events=self._finger_avoid_events,
             singularity_events=self._singularity_events,
             unreachable_target_frames=self._unreachable_frames,
             unreachable_target_frequency=float(self._unreachable_frames) / n,
@@ -334,4 +366,16 @@ class RobotFeasibilityDiagnostics:
             max_retargeting_adaptation_error_rad=(
                 float(np.max(self._adaptation_errors_rad)) if self._adaptation_errors_rad else 0.0
             ),
+            mean_bimanual_wrist_pos_error_m=(
+                float(np.mean(self._bimanual_pos_errors_m)) if self._bimanual_pos_errors_m else 0.0
+            ),
+            mean_bimanual_wrist_ori_error_rad=(
+                float(np.mean(self._bimanual_ori_errors_rad)) if self._bimanual_ori_errors_rad else 0.0
+            ),
+            head_actuated=self._head_actuated,
+            head_imitation_mode=self._head_mode,
+            mean_head_yaw_error_rad=(
+                float(np.mean(self._head_yaw_errors_rad)) if self._head_yaw_errors_rad else 0.0
+            ),
+            unintended_neutral_resets=int(self._unintended_neutral_resets),
         )

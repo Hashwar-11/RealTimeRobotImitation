@@ -175,7 +175,13 @@ class UnitreeG1Simulator:
             con = self.data.contact[i]
             b1 = int(self.model.geom_bodyid[con.geom1])
             b2 = int(self.model.geom_bodyid[con.geom2])
-            if b1 > 0 and b2 > 0:
+            if (
+                b1 > 0
+                and b2 > 0
+                and con.dist < -0.001
+                and self.model.body_parentid[b1] != b2
+                and self.model.body_parentid[b2] != b1
+            ):
                 self_collisions += 1
 
             mujoco.mj_contactForce(self.model, self.data, i, c_force)

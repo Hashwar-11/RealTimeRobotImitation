@@ -352,7 +352,7 @@ class AdaptiveTrajectoryGenerator:
             if confidence is None
             else np.clip(np.asarray(confidence, dtype=np.float64), 0.0, 1.0)
         )
-        if occlusion_warning:
+        if occlusion_warning and (confidence is None or float(np.mean(conf)) < 0.45):
             conf = np.minimum(conf, 0.25)
 
         fallback_q = self._q_ref if self._q_ref is not None else self.neutral_q

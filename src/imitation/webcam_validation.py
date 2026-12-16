@@ -1085,6 +1085,13 @@ def record_webcam_validation_session(
                 _ = sim.render_bgr()
             t_end = time.perf_counter()
 
+            feas_limit_viol = (
+                list(retarget_res.feasibility.joint_limit_violations)
+                if retarget_res.feasibility is not None
+                else []
+            )
+            combined_limit_warnings = list(dict.fromkeys(list(traj_res.clipped_joint_names) + feas_limit_viol))
+
             recorder.append_frame(
                 raw_frame_bgr=frame_bgr,
                 timestamp=timestamp,
@@ -1108,7 +1115,7 @@ def record_webcam_validation_session(
                 ik_orientation_error_rad=retarget_res.ik_orientation_error_rad,
                 replan_event=traj_res.replan_event,
                 rejected_target_event=traj_res.rejected_target_event,
-                limit_clipped_count=len(traj_res.clipped_joint_names),
+                limit_clipped_count=len(combined_limit_warnings),
                 velocity_limited=traj_res.velocity_limited,
                 acceleration_limited=traj_res.acceleration_limited,
                 jerk_limited=traj_res.jerk_limited,

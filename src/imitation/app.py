@@ -27,7 +27,7 @@ from imitation.dataset import (
     evaluate_collection_checklist,
     replay_and_curate_recorded_sessions_to_v2,
 )
-from imitation.filters import JointSafetyFilter
+from imitation.robust_diagnostics import HandTrackingDiagnostics, RobotFeasibilityDiagnostics
 from imitation.hand_diagnostics import (
     format_hand_jitter_report_markdown,
     run_hand_jitter_diagnostic_and_stabilization_benchmark,
@@ -88,6 +88,8 @@ class _LatestCameraReader:
         self._frame: np.ndarray | None = None
         self._timestamp: float = time.perf_counter()
         self._frame_seq: int = 0
+        self._last_read_seq: int = 0
+        self._dropped_frames: int = 0
         self._ok = False
         self._stopped = False
 
@@ -101,6 +103,16 @@ class _LatestCameraReader:
 
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    @property
+    def captured_frames(self) -> int:
+        with self._lock:
+            return int(self._frame_seq)
+
+    @property
+    def dropped_frames(self) -> int:
+        with self._lock:
+            return int(self._dropped_frames)
 
     def _loop(self) -> None:
         while not self._stopped:
@@ -122,6 +134,10 @@ class _LatestCameraReader:
         self._new_frame_event.wait(timeout=timeout)
         with self._lock:
             self._new_frame_event.clear()
+            if self._frame_seq > self._last_read_seq + 1:
+                self._dropped_frames += self._frame_seq - self._last_read_seq - 1
+            if self._frame_seq > 0:
+                self._last_read_seq = self._frame_seq
             return (
                 self._ok,
                 (None if self._frame is None else self._frame.copy()),
@@ -182,6 +198,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-mirror-robot",
         action="store_true",
         help="Use anatomical left=left mapping instead of mirror mode.",
+    )
+    parser.add_argument(
+        "--torso-head-assist",
+        action="store_true",
+        help="Optional bounded waist_yaw assist when human head turns (G1 has no actuated neck joints).",
     )
     parser.add_argument(
         "--camera-preset",
@@ -661,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
         sim.model,
         ik_iterations=12,
         mirror_robot=not args.no_mirror_robot,
+        enable_torso_head_assist=bool(args.torso_head_assist),
     )
 
     if args.analyze_dataset is not None:
@@ -831,6 +853,8 @@ def main(argv: list[str] | None = None) -> int:
     controller.reset(init_q)
     sim.apply_controlled_joints(retargeter.qpos_indices, init_q)
     metrics_tracker = MetricsTracker(window_size=60)
+    hand_diag = HandTrackingDiagnostics()
+    feas_diag = RobotFeasibilityDiagnostics()
 
     cap: cv2.VideoCapture | None = None
     live_reader: _LatestCameraReader | None = None
@@ -1069,6 +1093,14 @@ def main(argv: list[str] | None = None) -> int:
                 if obs.pose_visibility is not None
                 else 0.0
             )
+            hand_diag.update(obs)
+            feas_diag.update(retarget_res)
+            feas_limit_viol = (
+                list(retarget_res.feasibility.joint_limit_violations)
+                if retarget_res.feasibility is not None
+                else []
+            )
+            combined_limit_warnings = list(dict.fromkeys(list(traj_res.clipped_joint_names) + feas_limit_viol))
             frame_metrics = metrics_tracker.update(
                 timestamp=timestamp,
                 q_actual=ctrl_res.q_actual,
@@ -1081,7 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
                 sim_render_ms=(t_sim - t_ctrl) * 1000.0,
                 ik_position_error_m=retarget_res.ik_position_error_m,
                 ik_orientation_error_rad=retarget_res.ik_orientation_error_rad,
-                joint_limit_warnings=traj_res.clipped_joint_names,
+                joint_limit_warnings=combined_limit_warnings,
                 controller_saturation_ratio=ctrl_res.saturation_ratio,
                 pose_detected=obs.pose_detected,
                 left_hand_detected=obs.left_hand is not None,
@@ -1134,7 +1166,7 @@ def main(argv: list[str] | None = None) -> int:
                     joint_confidence=traj_res.confidence,
                     replan_event=traj_res.replan_event,
                     rejected_target_event=traj_res.rejected_target_event,
-                    limit_clipped_count=len(traj_res.clipped_joint_names),
+                    limit_clipped_count=len(combined_limit_warnings),
                     velocity_limited=traj_res.velocity_limited,
                     acceleration_limited=traj_res.acceleration_limited,
                     jerk_limited=traj_res.jerk_limited,
@@ -1300,6 +1332,24 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Occlusion rate      : {summary['occlusion_pct']:.1f} %")
     print(f"Self-collisions     : {int(summary['total_collisions'])}")
     print(f"Peak grip proxy     : {summary['peak_grip_force_n']:.1f} N")
+    h_sum = hand_diag.summary()
+    f_sum = feas_diag.summary()
+    print("\n=== Hand Tracking Diagnostics ===")
+    print(f"Identity switches   : {h_sum.left_right_identity_switches}")
+    print(f"Ambiguous frames    : {h_sum.ambiguous_identity_frames}")
+    print(f"Palm jumps (>0.55r) : {h_sum.palm_orientation_discontinuities} (max={h_sum.max_palm_orientation_jump_rad:.3f} rad)")
+    print(f"Finger jumps        : {h_sum.finger_angle_discontinuities} (max={h_sum.max_finger_angle_jump_rad:.3f} rad)")
+    print(f"Overlap jitter      : {h_sum.overlap_mean_landmark_jitter_m * 1000.0:.2f} mm ({h_sum.overlap_frames} frames)")
+    print("\n=== Robot Feasibility Diagnostics ===")
+    print(f"IK success rate     : {f_sum.ik_success_rate * 100.0:.1f} %")
+    print(f"Mean IK residual    : {f_sum.mean_ik_residual_error_m * 100.0:.2f} cm")
+    print(f"Limit violations    : {f_sum.joint_limit_violation_frames} frames")
+    print(f"Self-col avoided    : {f_sum.self_collision_events} events (finger={f_sum.finger_collision_avoidance_events})")
+    print(f"Unreachable rate    : {f_sum.unreachable_target_frequency * 100.0:.1f} %")
+    print(f"Mean adapt error    : {f_sum.mean_retargeting_adaptation_error_rad:.4f} rad")
+    print(f"Bimanual wrist err  : {f_sum.mean_bimanual_wrist_pos_error_m * 100.0:.2f} cm | ori={f_sum.mean_bimanual_wrist_ori_error_rad:.3f} rad")
+    print(f"Head joints         : {'ACTUATED' if f_sum.head_actuated else 'NONE (fixed on torso_link)'} | mode={f_sum.head_imitation_mode} | yaw_err={f_sum.mean_head_yaw_error_rad:.3f} rad")
+    print(f"Unintended resets   : {f_sum.unintended_neutral_resets}")
     return 0
 
 
