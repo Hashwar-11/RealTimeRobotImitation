@@ -77,6 +77,267 @@ Live Webcam / Phone USB or IP Camera / Video File / Recorded .npz Episode Replay
 
 ---
 
+## Complete Step-by-Step Pipeline Reference (Inputs, Algorithms, Functions & Outputs)
+
+The end-to-end synchronous imitation loop runs inside `main()` in `src/imitation/app.py`. The handoff between **MediaPipe** and **Retargeting** happens in two direct calls:
+
+```python
+obs = tracker.process(frame_bgr, timestamp_ms=int(timestamp * 1000.0), mirrored=mirrored)
+retarget_res = retargeter.retarget(obs)
+```
+
+### Overview Dataflow Summary
+
+| Stage | Module & Main Function | Exact Input | Core Algorithm(s) | Exact Output |
+|---|---|---|---|---|
+| **0. Frame Capture** | `src/imitation/app.py`<br>`_LatestCameraReader.read()` / `cv2.VideoCapture.read()` | Raw webcam / video stream | Latest-frame async reader + `cv2.flip(..., 1)` (live webcam) + monotonic timestamps | `frame_bgr: np.ndarray (H, W, 3) uint8`, `timestamp_ms: int` |
+| **1. MediaPipe + Perception Bridge** | `src/imitation/perception.py`<br>`PoseHandTracker.process()` | `bgr_frame`, `timestamp_ms`, `mirrored` | MediaPipe **33-pt Pose** + **21-pt × 2 Hand** (`75` raw landmarks), C1 border weights, `4.2 m/s` velocity & `±20%` bone-length gate, **One-Euro filter**, hand identity & palm-basis stabilization | `PerceptionResult` (`pose_3d (33,3)`, `pose_2d (33,3)`, `left_hand`/`right_hand` `HandObservation (21,3)`, `head_orientation`, `pose_uncertainty_m`) |
+| **2. Retargeting & Prioritized IK** | `src/imitation/retargeting.py`<br>`UnitreeG1Retargeter.retarget()` | `obs: PerceptionResult` | Gravity-stabilized human torso basis, limb-length scaling, **Confidence-Weighted Task-Space DLS IK** with **SVD singularity damping** + **cubic limit barrier**, 3-DoF world-frame wrist orientation IK, **22-DoF Revo 5-finger curl/tendon retargeting**, fingertip clearance & self-collision guard | `RetargetResult` (`q_controlled (39,)` rad, `joint_confidence (39,)`, `ik_position_error_m`, `ik_orientation_error_rad`, `left_grip_ratio`, `right_grip_ratio`) |
+| **3. Optional Voice Override (`--voice`)** | `src/imitation/voice_bridge.py`<br>`BackgroundVoiceListener` + `VoiceCommandOverrideController.apply_override()` | Live 16 kHz mic chunks + `q_desired (39,)` + `q_sim_curr (39,)` | `100 Hz` 2nd-order HPF + `EnergySpectralVAD` + `FasterWhisperRecognizer` (`tiny.en` CPU INT8) + `NaturalLanguageCommandParser` + `CommandValidator` + `EmergencyStopController` + quintic/raised-cosine gesture blend | `(q_desired (39,), voice_active, l_grip_ov, r_grip_ov)` |
+| **4. Adaptive Trajectory & Safety** | `src/imitation/trajectory.py`<br>`AdaptiveTrajectoryGenerator.step()` + `SafetySupervisor` | `q_desired (39,)`, `timestamp`, `confidence (39,)`, `q_actual`, `v_actual`, `ik_error_m`, `occlusion_warning` | 3rd-order reference state `(q_ref, v_ref, a_ref, j_ref)`, discontinuity jump classifier, 2-stage confidence degradation (`hold` → `neutral_relax`), braking envelope & vel/acc/jerk limits | `TrajectoryStepResult` (`q_ref`, `v_ref`, `a_ref`, `j_ref` all `(39,)`, `degradation_mode`, limit flags) |
+| **5. Closed-Loop PD Controller** | `src/imitation/controller.py`<br>`JointPDController.step()` | `q_ref (39,)`, `v_commanded (39,)`, `q_measured (39,)`, `q_dot_measured (39,)` | Exact analytical critically-damped 2nd-order PD + velocity feedforward (`ff=0.82`) + MuJoCo `forcerange` torque clamping | `ControllerStepResult` (`q_actual (39,)`, `q_dot_actual (39,)`, `q_ctrl_target (39,)`, `applied_torques_nm (39,)`, `tracking_error_rad`) |
+| **6. MuJoCo Sim & Visualization** | `src/imitation/sim.py` + `visualization.py`<br>`UnitreeG1Simulator.apply_controlled_joints()` | `ctrl_res.q_actual (39,)`, `q_ctrl_target`, `left_grip_ratio`, `right_grip_ratio` | Welded Option A standing base (`z=0.793 m`), `mj_kinematics` + `mj_collision` penetration check, `mj_contactForce` query, `sim.render_bgr()`, `compose_side_by_side()` | `HandForceTelemetry`, side-by-side OpenCV HUD (`human_vis \| robot_bgr`), optional `.npz` Schema v2.0 episode |
+
+---
+
+### Stage 1: MediaPipe Detection & Perception Bridge (`src/imitation/perception.py`, `src/imitation/filters.py`)
+
+**Main Function:** `PoseHandTracker.process(bgr_frame: np.ndarray, timestamp_ms: int, mirrored: bool = True) -> PerceptionResult`
+
+- **Exact Input:**
+  - `bgr_frame`: `np.ndarray` shape `(H, W, 3)`, `uint8` BGR image (resized to `256 px` width for Pose, `384 px` / `hand_inference_width` for Hands, converted to contiguous RGB `mp.Image`).
+  - `timestamp_ms`: Strictly monotonic integer milliseconds (`max(timestamp_ms, last + 1)`).
+  - `mirrored`: `True` for live webcam (`cv2.flip(raw_frame, 1)`), `False` for pre-recorded video.
+- **What MediaPipe Detects (`75` Raw Landmarks Total When Both Hands Are Visible):**
+  1. `self._pose_landmarker.detect_for_video(mp_image, ts_ms)` → **33 Pose landmarks**:
+     - `raw_2d`: `(33, 3)` normalized image coordinates `[x, y, z]`.
+     - `raw_3d`: `(33, 3)` hip-centered metric world coordinates in meters.
+     - Upper-body anchors used downstream (`UPPER_BODY_KEYPOINTS`): `NOSE (0)`, `LEFT/RIGHT_SHOULDER (11, 12)`, `LEFT/RIGHT_ELBOW (13, 14)`, `LEFT/RIGHT_WRIST (15, 16)`, `LEFT/RIGHT_HIP (23, 24)`, plus wrist pinky/index/thumb tips (`17–22`) and eyes/ears (`2, 5, 7, 8`) for head orientation.
+  2. `self._hand_landmarker.detect_for_video(mp_hand_image, ts_ms)` (sync or async `_AsyncHandWorker` every `hand_stride` frames) → **21 Hand landmarks per hand (`42` total across left + right)**:
+     - `pts_2d`: `(21, 3)` normalized image coordinates; `pts_3d`: `(21, 3)` wrist-centered metric coordinates in meters (`HAND_WRIST=0`, `THUMB 1–4`, `INDEX 5–8`, `MIDDLE 9–12`, `RING 13–16`, `PINKY 17–20`).
+- **Exact Functions & Algorithms Bridging Raw MediaPipe Output to Retargeting:**
+  1. **Smooth Image-Border Confidence Weighting (`PoseHandTracker.process`)**: Computes `raw_conf = min(visibility, presence)` and multiplies by a smooth C1 border margin factor `border_weight` so landmarks near the frame edge fade smoothly instead of jumping.
+  2. **`PoseHandTracker._enforce_anatomical_consistency_and_outlier_gate(raw_3d, pose_vis, dt)`**: Rejects pose spikes exceeding human physiological velocity (`4.2 m/s` body) and clamps arm bone lengths (`shoulder→elbow`, `elbow→wrist`, `shoulder→shoulder`) within `±20%` of an online EMA reference.
+  3. **`OneEuroFilter.filter(x, t)` (`src/imitation/filters.py`)**: Adaptive velocity-dependent low-pass filter applied independently to `pose_2d` and `cleaned_3d` (smooths stationary jitter while passing fast deliberate gestures with minimal lag).
+  4. **`estimate_head_orientation(pose_3d, pose_2d, pose_vis)`**: Estimates `[yaw_rad, pitch_rad, roll_rad]` from nose/eyes/ears relative to shoulder midpoint, then filters via `_head_rpy_filter` (`OneEuroFilter`) into `HeadOrientationEstimate`.
+  5. **`_HandIdentityTracker.assign(...)`** (with `_hand_bbox_2d` and `_bbox_iou`): Resolves whether each detected 21-landmark hand is anatomical `"left"` or `"right"` using MediaPipe handedness score, distance to pose wrists (`LEFT_WRIST`/`RIGHT_WRIST`), temporal continuity, and 2D bounding-box IoU overlap detection (`hands_overlapping`).
+  6. **`_HandStabilizer.update_observed(...)` / `hold_current(...)`** (with `assess_hand_landmark_confidence`, `compute_palm_basis_3d`, `compute_finger_bend_angles_3d`): Rejects finger jumps (`> 2.8 m/s`), One-Euro filters the 21 3D hand landmarks, computes an orthonormal `(3, 3)` palm rotation frame `palm_basis = [x_fwd, y_lat, z_normal]`, and smoothly holds/decays hand state across brief detection gaps.
+- **Exact Output (`PerceptionResult` dataclass):**
+  - `pose_detected: bool`, `pose_2d: (33, 3)`, `pose_3d: (33, 3)` (meters), `pose_visibility: (33,)` in `[0, 1]`, `pose_uncertainty_m: (33,)` (meters), `left_hand: HandObservation | None`, `right_hand: HandObservation | None`, `head_orientation: HeadOrientationEstimate | None`, `occlusion_warning: bool`, `tracking_valid: bool`, `timestamp: float` (seconds).
+
+---
+
+### Stage 2: Task-Space Retargeting & Prioritized IK (`src/imitation/retargeting.py`)
+
+**Main Function:** `UnitreeG1Retargeter.retarget(obs: PerceptionResult) -> RetargetResult`
+
+- **Exact Input:** `obs: PerceptionResult` from Stage 1 (if `pose_detected=False`, gracefully holds then relaxes toward `neutral_controlled_q()` and decays hand state machines via `_HandContinuityStateMachine.step()`).
+- **Exact Algorithms & Functions Converting `PerceptionResult` into 39 Robot Joint Angles:**
+  1. **Human-to-Robot Body Frame Alignment (`_compute_human_body_frame`)**: Builds a gravity-stabilized orthonormal torso frame `[x_forward, y_left, z_up]` from `LEFT/RIGHT_SHOULDER` and `LEFT/RIGHT_HIP` (anchoring `z_up` upright when hips are out of frame).
+  2. **Waist / Torso Retargeting (`_estimate_waist_angles`)**: Extracts `[waist_yaw, waist_roll, waist_pitch]` (locking roll/pitch upright when hip landmarks are unreliable, with optional `--torso-head-assist` yaw coupling).
+  3. **Workspace Scaling & Clearance (`_project_arm_target_to_workspace`, `_enforce_hand_to_hand_clearance`)**: Scales human `shoulder→elbow` and `shoulder→wrist` vectors to Unitree G1 arm link lengths, projects targets inside the spherical reachable workspace, and enforces minimum separation between left and right wrists.
+  4. **Confidence-Weighted Task-Space Prioritized Arm IK (`_solve_arm_ik` → `_solve_arm_ik_with_diagnostics`)**:
+     - Solves the 4 proximal joints per arm (`shoulder_pitch`, `shoulder_roll`, `shoulder_yaw`, `elbow`) on a private MuJoCo `_ik_data` model (`6×4` stacked Jacobian `[w_elbow * J_elbow; w_wrist * J_wrist]` via `mujoco.mj_jacBody`).
+     - Uses **SVD-based singularity detection (`np.linalg.svd`)** with adaptive Levenberg–Marquardt / Damped Least-Squares damping (`eff_damping`), posture/temporal regularization toward neutral and previous angles, and a **smooth cubic joint-limit barrier gradient** (`-k * norm_pos^3`).
+  5. **3-DoF World-Frame Wrist Orientation IK (`_compute_target_hand_rotation`, `_estimate_wrist_angles_in_body_frame`, `_solve_wrist_orientation_ik`)**:
+     - Builds target `3×3` hand rotation matrix `R_target` by fusing Pose arm/forearm/pinky/index cues with the 21-landmark Hand `palm_basis`, then runs 3-DoF DLS orientation IK on `[wrist_roll, wrist_pitch, wrist_yaw]` using `jacr` and rotation-matrix cross-product error (`0.5 * sum(R_curr[:, i] × R_target[:, i])`), plus deadband/rate-limited smoothing.
+  6. **22-DoF Revo 5-Finger Hand Retargeting (`_HandContinuityStateMachine.step` → `_compute_revo_5finger_hand_joints`, `_finger_curl_pair`, `compute_hand_grip_aperture_and_curls`)**:
+     - Maps each hand's 21 3D landmarks into **11 Revo finger DoF per hand (`22` total)**: `thumb_0/1/2` (opposition/CMC + flexion) and `index/middle/ring/pinky_0/1` (proximal + distal curl with flexor tendon coupling and neighbor-finger synergy), plus occlusion hold/release continuity.
+  7. **Bimanual Coordination & Collision Safety (`_resolve_bimanual_fingertip_coordination_and_collision`, `get_fingertip_positions_world`, `_has_upper_body_self_collision`)**: Checks upper-body/hand self-collision in MuJoCo and prevents inter-hand penetration.
+- **Exact Output (`RetargetResult`):**
+  - `q_controlled: np.ndarray` shape `(39,)` in radians, ordered as:
+    - `[0..2]` **Waist (3 DoF):** `waist_yaw_joint`, `waist_roll_joint`, `waist_pitch_joint`
+    - `[3..9]` **Left Arm (7 DoF):** `left_shoulder_{pitch,roll,yaw}_joint`, `left_elbow_joint`, `left_wrist_{roll,pitch,yaw}_joint`
+    - `[10..20]` **Left Revo Hand (11 DoF):** `left_hand_thumb_{0,1,2}_joint`, `left_hand_{index,middle,ring,pinky}_{0,1}_joint`
+    - `[21..27]` **Right Arm (7 DoF):** `right_shoulder_{pitch,roll,yaw}_joint`, `right_elbow_joint`, `right_wrist_{roll,pitch,yaw}_joint`
+    - `[28..38]` **Right Revo Hand (11 DoF):** `right_hand_thumb_{0,1,2}_joint`, `right_hand_{index,middle,ring,pinky}_{0,1}_joint`
+  - Plus `joint_confidence (39,)`, `ik_position_error_m`, `ik_orientation_error_rad`, `left_grip_ratio` / `right_grip_ratio`, `left_hand_state` / `right_hand_state`, `q_lower_body`, `pelvis_z_offset`, `feasibility`.
+
+---
+
+### Stage 3 (Opt-In `--voice`): Background Voice Override (`src/imitation/voice_bridge.py`)
+
+When running `uv run --no-sync humanoid-imitate --voice`, `BackgroundVoiceListener` runs the shared live voice pipeline (Voice Stages V1–V4 below) on a background daemon thread and submits `TranscriptionResult` into `VoiceCommandOverrideController`:
+
+- **Hook in `src/imitation/app.py`:** `q_desired, voice_active, l_grip_ov, r_grip_ov = voice_override.apply_override(q_desired, q_sim_curr)` runs immediately after `retargeter.retarget(obs)` and before `AdaptiveTrajectoryGenerator.step(...)`.
+- **Supported Live Override Gestures:** Smoothly executes **`wave`**, **`raise_hand`**, **`greet`** on the commanded anatomical arm(s) while webcam mimicking continues, freezes joints on **`stop`** (`[u]` to unlock), and aborts on **`cancel`**. See the full **[Complete Voice Command Pipeline Reference](#complete-voice-command-pipeline-reference-mic--vad--whisper--nlu--safety--robot)** right below for every stage, formula, function name, input, and output.
+
+---
+
+### Stages 4–6: Trajectory Safety, Closed-Loop Control & MuJoCo Execution
+
+- **Stage 4 — `AdaptiveTrajectoryGenerator.step(...)` & `SafetySupervisor` (`src/imitation/trajectory.py`):**
+  - *Input:* `q_desired (39,)`, `timestamp`, `confidence (39,)`, `q_actual`, `v_actual`, `ik_error_m`, `occlusion_warning`.
+  - *Algorithm:* Sanitizes `NaN/Inf`, classifies real human acceleration vs. implausible jumps, enforces joint limits + lookahead braking + velocity/acceleration/jerk bounds (`SafetySupervisor.enforce_dynamics`), and applies 2-stage confidence hold/relaxation.
+  - *Output:* `TrajectoryStepResult` (`q_ref`, `v_ref`, `a_ref`, `j_ref` all `(39,)`).
+- **Stage 5 — `JointPDController.step(...)` (`src/imitation/controller.py`):**
+  - *Input:* `q_ref`, `v_commanded`, `q_measured`, `q_dot_measured`, `q_raw_ik`.
+  - *Algorithm:* Analytical critically-damped 2nd-order PD + velocity feedforward (`feedforward_vel_gain=0.82`) + MuJoCo actuator `forcerange` torque clamping.
+  - *Output:* `ControllerStepResult` (`q_actual (39,)`, `q_dot_actual (39,)`, `q_ctrl_target (39,)`, `applied_torques_nm (39,)`, `tracking_error_rad`, `saturation_ratio`).
+- **Stage 6 — `UnitreeG1Simulator.apply_controlled_joints(...)` (`src/imitation/sim.py`) & `compose_side_by_side(...)` (`src/imitation/visualization.py`):**
+  - *Input:* `ctrl_res.q_actual (39,)`, `q_ctrl_target`, `left_grip_ratio`, `right_grip_ratio`.
+  - *Algorithm:* Applies upper-body/hand joints on welded standing base (`z=0.793 m`), checks self-penetration (`_has_executed_upper_body_penetration`), inspects MuJoCo solver contacts (`_query_mujoco_contacts` via `mj_contactForce`), computes `HandForceTelemetry`, renders MuJoCo (`sim.render_bgr()`), and displays `human_vis | robot_bgr` via `cv2.imshow()`.
+
+---
+
+## Complete Voice Command Pipeline Reference (Mic → VAD → Whisper → NLU → Safety → Robot)
+
+The voice stack converts raw microphone vibrations into typed, safety-validated robot commands without ever feeding unvalidated audio or text directly to actuators. **Voice Stages V1–V4 are shared across all three entrypoints**, which then route validated commands into **Path A** (Live Imitation Override), **Path B** (Standalone MuJoCo Dynamic Assistant), or **Path C** (Voice-Only Diagnostic CLI).
+
+```
+[PipeWire / ALSA Mic] (mono float32, 16 kHz / 44.1 kHz / 48 kHz)
+         │
+         ▼  V1: SoundDeviceAudioInput + _resample_mono()          [src/voice/audio_input.py]
+    AudioChunk (30 ms = 480 samples @ 16 kHz, sample-exact timestamps)
+         │
+         ▼  V2: EnergySpectralVAD (100 Hz HPF, FFT+SFM, ZCR, hysteresis) [src/voice/vad.py]
+            + capture_audio_segments() (pause bridge, flush tail)       [src/voice/capture.py]
+    SpeechSegment (audio float32 (M,), start_s, end_s, is_complete, snr_db)
+         │
+         ▼  V3: FasterWhisperRecognizer.transcribe()                [src/voice/speech_recognition.py]
+            (100 Hz HPF -> overdrive atten/boost -> 0.15s zero pad -> whisper-tiny.en INT8 -> filters)
+    TranscriptionResult (text, confidence, is_complete, error, diagnostics)
+         │
+         ▼  V4: NaturalLanguageCommandParser.parse()                [src/language/command_parser.py]
+            -> CommandValidator.validate()                          [src/language/command_validator.py]
+            -> EmergencyStopController (STOP / CANCEL priority-1)   [src/safety/emergency_stop.py]
+    ValidationResult (valid, command: TaskCommand, requires_clarification, is_emergency_interrupt)
+         │
+         ├──► Path A (`humanoid-imitate --voice`):
+         │      BackgroundVoiceListener -> VoiceCommandOverrideController.apply_override()
+         │      ──► blends q_desired (39,) ──► AdaptiveTrajectoryGenerator ──► JointPDController ──► MuJoCo
+         │
+         ├──► Path B (`scripts/run_robot_assistant.py`):
+         │      VoiceAssistantSession -> TaskExecutionManager (15-state FSM) -> SkillRegistry -> MuJoCoDynamicRobotBackend (`mj_step`)
+         │
+         └──► Path C (`scripts/listen_and_transcribe.py`):
+                capture_audio_segments() + NLU/Validation JSON report (zero robot motion)
+```
+
+### Voice Pipeline Overview Summary
+
+| Stage | Module & Main Function | Exact Input | Core Algorithm(s) | Exact Output |
+|---|---|---|---|---|
+| **V1. Audio Capture** | `src/voice/audio_input.py`<br>`SoundDeviceAudioInput.start()` + `read_chunk()` | Live PortAudio hardware mic stream (`mono float32`, device e.g. `[20] default` or ALSA `hw:0,0`) | Rate negotiation (`16 kHz` → default → `44.1/48 kHz`), anti-aliased `scipy.signal.resample_poly` (`_resample_mono`), bounded queue (`max_queue_chunks=256`), sample-exact timestamps | `AudioChunk(samples: (480,) float32, sample_rate_hz=16000, timestamp_s: float)` every `30 ms` |
+| **V2. HPF, VAD & Capture** | `src/voice/vad.py`<br>`EnergySpectralVAD.process_chunk()`<br>`src/voice/capture.py`<br>`capture_audio_segments()` | Stream of `30 ms` `AudioChunk` objects | 2nd-order `100 Hz` Butterworth HPF (`_apply_highpass`), `0.25 s` calibration (`calibrate_noise_floor`), Hann FFT `100–3800 Hz` band ratio + spectral flatness (`_spectral_features`) + ZCR, `3`-chunk onset + continuation hysteresis, steady-fan unlatch, pause bridging (`<= 1.2 s`) | `SpeechSegment(audio: (M,) float32, sample_rate_hz=16000, start_s, end_s, is_complete, peak_rms, snr_db)` + `CaptureReport` / `VADDiagnostics` |
+| **V3. Speech Recognition** | `src/voice/speech_recognition.py`<br>`FasterWhisperRecognizer.transcribe()` | `SpeechSegment.audio (M,) float32`, `sample_rate_hz`, `is_complete` | Duration/RMS validation gates, `100 Hz` HPF, unclipped float32 overdrive attenuation / quiet boost, `0.15 s` zero edge pad, CTranslate2 `models/whisper-tiny.en` (`int8`, `beam_size=3`), hallucination & non-speech filtering, calibrated score | `TranscriptionResult(transcription, confidence, language, duration_s, is_complete, error, diagnostics)` |
+| **V4. NLU, Validation & E-Stop** | `src/language/command_parser.py`<br>`NaturalLanguageCommandParser.parse()`<br>`command_validator.py`<br>`CommandValidator.validate()` | `TranscriptionResult` (+ optional visible scene object count/spec) | Priority-1 `STOP`/`CANCEL` match, incomplete-segment rejection, `0.60` confidence gates, deterministic regex/slot parsing (or motor-free guarded LLM), capability & ambiguity checks, `EmergencyStopController` latch | `ParseResult` → `ValidationResult(valid, command: TaskCommand \| None, errors, warnings, requires_clarification, is_emergency_interrupt)` |
+| **V5. Robot Execution (3 Paths)** | `src/imitation/voice_bridge.py` (Path A)<br>`src/task_manager/voice_session.py` + `executor.py` (Path B)<br>`scripts/listen_and_transcribe.py` (Path C) | `TranscriptionResult` / `ValidationResult` | **A:** Quintic/raised-cosine arm override blended into `q_mimic (39,)`<br>**B:** 15-state `TaskStateMachine` + `SkillRegistry` + `MuJoCoDynamicRobotBackend`<br>**C:** JSON diagnostics only | Robot joint trajectory / MuJoCo dynamic rollout (`mj_step`), E-stop latch, or JSON CLI audit |
+
+---
+
+### Voice Stage V1: Live Microphone Capture & Anti-Aliased Resampling (`src/voice/audio_input.py`)
+
+**Main Class & Methods:** `SoundDeviceAudioInput` (`resolve_device_info`, `list_devices`, `start`, `_callback`, `read_chunk`, `drain_queue`, `flush_queue`, `stop`, `record_push_to_talk`), plus deterministic test/file sources `BufferAudioInput` and `WavFileAudioInput`.
+
+- **Exact Input:** Raw PortAudio microphone frames pulled by `sounddevice.InputStream` (mono `float32`, `blocksize` computed from hardware capture rate and `chunk_duration_ms=30`).
+- **How Capture Works Step by Step:**
+  1. **Device Lookup (`resolve_device_info`):** Resolves explicit integer/substring device (e.g., `--device 20` for PipeWire `default`) or the system default input device into an `AudioDeviceInfo`.
+  2. **Sample-Rate Negotiation (`start`):** Tests candidate sample rates in order: `[16000, dev_info.default_samplerate_hz, 44100, 48000]` via `sd.check_input_settings(..., channels=1, dtype="float32")`. Laptop ALSA codecs that refuse `16,000 Hz` open cleanly at `44,100 Hz` or `48,000 Hz`.
+  3. **Anti-Aliased Resampling (`_callback` → `_resample_mono`):** When hardware capture rate differs from `16,000 Hz`, `_resample_mono(mono, src_sr, 16000)` downsamples each chunk using `scipy.signal.resample_poly` (`up/down` reduced by `math.gcd`) with edge-padding / length matching (or `np.interp` fallback if SciPy is absent).
+  4. **Sample-Exact Queuing & Disconnect Guard (`_callback`, `read_chunk`, `drain_queue`):** Computes monotonic timestamp `_samples_emitted / sample_rate_hz`, pushes chunks into a bounded `queue.Queue(maxsize=max_queue_chunks)` (`256` chunks ≈ `7.68 s` buffer, dropping oldest only on overflow and counting `dropped_chunks`), drains remaining queued chunks cleanly at capture end via `drain_queue()`, and raises `AudioCaptureError` if hardware stalls past `disconnect_timeout_s` (`3.0 s`).
+- **Exact Output:** Sequence of `AudioChunk(samples: np.ndarray shape (480,) float32, sample_rate_hz=16000, timestamp_s: float)` chunks every `30 ms`.
+
+---
+
+### Voice Stage V2: High-Pass Filtering, Noise Calibration, VAD & Utterance Capture (`src/voice/vad.py`, `src/voice/capture.py`)
+
+**Main Classes & Functions:** `EnergySpectralVAD` (`calibrate_noise_floor`, `_apply_highpass`, `_zero_crossing_rate`, `_spectral_features`, `process_chunk`, `_emit_segment`, `flush`, `diagnostics`), `SileroOnnxVAD` (optional ONNX factory via `create_vad`), and `capture_audio_segments` (`_append_unique_segment`, `_merge_push_to_talk_segments`).
+
+- **Exact Input:** Stream of `30 ms` `AudioChunk` frames from Stage V1.
+- **How Clean Speech Segmentation Works Step by Step:**
+  1. **Streaming 2nd-Order `100 Hz` Butterworth High-Pass Filter (`_apply_highpass`):** Removes microphone DC step offsets and `1–80 Hz` laptop fan/chassis/handling rumble while preserving voice fundamentals (`>= 100 Hz`), maintaining filter state (`_hp_zi`, initialized on chunk `0` with `sosfilt_zi * float(arr[0])` to avoid startup clicks).
+  2. **Startup Noise-Floor Calibration (`calibrate_noise_floor`):** On live mics, captures an initial `0.25 s` window (`~8` chunks), discards chunk `0` (PortAudio stream-open pop if `>= 4` chunks), warms HPF filter state, and initializes `_noise_floor` from the **40th percentile** chunk RMS.
+  3. **Per-Chunk Acoustic Feature Extraction (`process_chunk`):**
+     - **RMS Energy:** Root-mean-square of DC-centered filtered chunk.
+     - **Zero-Crossing Rate (`_zero_crossing_rate`):** Rejects sub-bass thumps (`zcr` too low) and broadband static hiss (`zcr` too high).
+     - **Hann-Windowed Spectral Features (`_spectral_features`):** Computes FFT power spectrum (`np.fft.rfft` with `np.hanning`), **speech-band energy ratio** (`100–3800 Hz` / total PSD, config `min_speech_band_ratio=0.55`), and **spectral flatness measure (`sfm`)** (geometric mean / arithmetic mean in `100–3800 Hz`).
+  4. **Dual-Threshold Hysteresis & Onset Confirmation:**
+     - **Speech Onset Gate (when idle):** Requires `rms >= max(0.010, 1.65 * noise_floor)`, `0.005 <= zcr <= 0.48`, and `band_ratio >= 0.55` sustained for `onset_confirm_chunks=3` consecutive chunks (`90 ms`) so short clicks/pops never trigger false segments.
+     - **Speech Continuation Gate (inside active utterance):** Relaxes thresholds to `rms >= max(0.0055, 1.30 * noise_floor)`, `0.003 <= zcr <= 0.70`, and `band_ratio >= 0.25` so quiet trailing syllables and unvoiced fricatives (`/s/`, `/f/`) are not clipped off.
+  5. **Spike-Protected Noise Adaptation & Fan Unlatching:** When idle, `_noise_floor` slowly tracks quiet background only when `rms < max(energy_threshold * 0.9, noise_floor * 1.4)` (ignoring transient clicks). When stuck active over a rolling `40`-chunk window, checks `p10` / `p90` RMS ratio (`< 2.2`) and median spectral flatness (`med_sfm > 0.08`) to raise `_noise_floor` and unlatch steady fan noise.
+  6. **Pre-Roll, Post-Roll, Hangover & Segment Validation (`_emit_segment`):** Prepends `150 ms` pre-roll before confirmed onset, bridges intra-word silence below `vad_silence_hangover_ms=900 ms`, caps utterances at `vad_max_utterance_s=8.0 s` (`is_complete=False`), appends `150 ms` post-roll, and drops spurious segments shorter than `250 ms` or with `peak_rms < max(0.010, 1.35 * noise_floor)`.
+  7. **Capture Modes (`capture_audio_segments` in `src/voice/capture.py`):**
+     - **`push_to_talk`:** Runs the **full** `duration_s` recording window without stopping on the first VAD segment, drains queued chunks after `stop()`, flushes any active VAD tail (`vad.flush()`), prevents overlapping/duplicate emits (`_append_unique_segment`), and bridges natural mid-command pauses up to `1.2 s` (`_merge_push_to_talk_segments`, subject to `max_utterance_s`).
+     - **`continuous`:** Emits each complete utterance immediately via `on_segment` without merging separate commands.
+- **Exact Output:** Validated `SpeechSegment(audio: np.ndarray shape (M,) float32, sample_rate_hz=16000, start_s, end_s, is_complete, peak_rms, snr_db)` + `CaptureReport` / `VADDiagnostics`.
+
+---
+
+### Voice Stage V3: Audio Conditioning & Faster Whisper ASR (`src/voice/speech_recognition.py`)
+
+**Main Class & Methods:** `FasterWhisperRecognizer` (`check_availability`, `_ensure_model`, `transcribe`), returning `TranscriptionResult` (with `CallableSpeechRecognizer` / `create_speech_recognizer` for tests/pluggable backends).
+
+- **Exact Input:** `audio: np.ndarray (M,) float32`, `sample_rate_hz: int`, `is_complete: bool` from Stage V2.
+- **How Speech-to-Text Works Step by Step:**
+  1. **Sanity Gates:** Rejects `sample_rate_hz <= 0` (`"invalid_sample_rate"`), empty arrays (`"empty_audio"`), `NaN`/`Inf` (`"invalid_audio_non_finite"`), segments shorter than `0.10 s` (`"audio_too_short"`), and near-zero RMS `< 1e-4` (`"silent_audio"`) — returning `error` explicitly rather than faking silence as valid output.
+  2. **Filtering & Resampling:** Applies `_highpass_filter_mono(arr, sr, 100.0)` and resamples non-16 kHz inputs via `_resample_mono(..., 16000)`.
+  3. **Dynamic Float32 Overdrive Attenuation & Quiet Gain Boost:**
+     - PipeWire/PulseAudio microphones often deliver unclipped `float32` peaks above `1.0` (measured up to `3.67` on live laptop mic). Instead of hard-clipping `[ -1, 1 ]` (which distorts speech into gibberish), if `post_peak > 0.95` it attenuates cleanly by `gain = 0.85 / post_peak`.
+     - Conversely, quiet valid speech (`0.02 <= post_peak < 0.45`) is boosted toward `target_peak=0.60` (capped at `max_gain=4.0`), then clipped safely to `[-1.0, 1.0]`.
+  4. **Edge Padding & Local Faster Whisper Decode:** Pads both ends with `0.15 s` (`2400` zero samples) so initial/final consonants are not cut off by Whisper's acoustic frame window, then decodes locally on CPU (`WhisperModel("models/whisper-tiny.en", device="cpu", compute_type="int8", cpu_threads=2, local_files_only=True)`) with `language="en"`, `beam_size=3`, `temperature=(0.0, 0.2)`, `condition_on_previous_text=False`, and `vad_filter=False` (already segmented by V2).
+  5. **Post-Decode Hallucination & Non-Speech Filtering:** Discards raw Whisper segments that are punctuation-only (`not any(ch.isalnum())`), looping hallucinations (`compression_ratio > 2.3` → `error="hallucination_filtered"`), high non-speech probability (`no_speech_prob >= 0.80` or `>= 0.60 and avg_logprob < -0.75` → `error="no_speech_detected"`), or extremely poor log-probability (`avg_logprob < -1.15` → `error="low_logprob_filtered"`).
+  6. **Calibrated Confidence Formula:** Combines character-length-weighted `avg_logprob` and `no_speech_prob`:
+     `confidence = clip(exp(avg_logprob * 0.50) * (1.0 - avg_no_speech_prob), 0.0, 1.0)`.
+- **Exact Output:** `TranscriptionResult(transcription: str, confidence: float, language: str, duration_s: float, is_complete: bool, backend: "faster_whisper", latency_ms: float, error: str | None, diagnostics: dict)` (`diagnostics` includes `audio_rms`, `audio_peak`, `gain_applied`, `padded_duration_s`, `raw_segment_count`, `kept_segment_count`, `avg_logprob`, `no_speech_prob`, `compression_ratio`).
+
+---
+
+### Voice Stage V4: NLU Parsing, Command Validation & E-Stop Safety (`src/language/`, `src/safety/emergency_stop.py`)
+
+**Main Classes & Functions:** `NaturalLanguageCommandParser.parse()` (`_normalize_text`, `_extract_arm`, `_extract_speed_scale`, `_extract_object_spec`, `_parse_deterministic`, `_try_llm_parse`), `CommandValidator.validate()`, and `EmergencyStopController` (`trigger_estop`, `request_cancel`, `clear_cancel`, `reset`, `check_allowed`).
+
+- **Exact Input:** `TranscriptionResult` (or raw text in text replay) plus optional visible scene context (`visible_object_count`, `active_object`).
+- **How Language Understanding & Safety Gating Work Step by Step:**
+  1. **Normalization & Empty/Error Propagation (`_normalize_text`, `parse`):** Lowercases text and strips stray punctuation. If normalized text is empty, returns `ParseStatus.INCOMPLETE` with `reason=f"transcription_error:{stt_error}"` when ASR reported an error (never silently pretending recognition succeeded).
+  2. **Priority-1 Safety Interrupts (Bypass Confidence Drop):** Immediately matches `emergency stop|e-stop|estop|halt|freeze|stop` → `ActionType.STOP` and `cancel|abort|never mind|nevermind` → `ActionType.CANCEL` even if STT confidence was modest (`confidence = max(stt_conf, 0.95)`), and `CommandValidator.validate()` marks them `is_emergency_interrupt=True`.
+  3. **Completeness & Dual Confidence Gates (`config/voice.yaml`):**
+     - Rejects cut-off segments (`is_complete=False` → `ParseStatus.INCOMPLETE`, `reason="incomplete_speech_segment"`).
+     - Rejects low ASR confidence (`stt_conf < min_transcription_confidence`, default **`0.60`** → `ParseStatus.LOW_CONFIDENCE`).
+     - `CommandValidator.validate()` rejects `TaskCommand.confidence < min_confidence` (`0.60`). Both trigger `requires_clarification=True` instead of guessing motion.
+  4. **Symbolic Slot & Attribute Extraction (`_parse_deterministic` / optional `_try_llm_parse`):**
+     - Classifies utterances into the **15 typed `ActionType` symbols**: `wave`, `raise_hand`, `point`, `greet`, `look_toward`, `find_object`, `reach`, `grasp`, `lift`, `hold`, `place`, `pick_and_place`, `release`, `stop`, `cancel`.
+     - Extracts `ArmSide` (`left`, `right`, `both`, `auto`), `ExecutionConstraints.max_speed_scale` (`slowly`/`slow`/`gently`/`carefully` → `0.45`), `ObjectSpec` (class + attributes like color/material/size/relative phrase), `DestinationSpec`, and compound actions (`find X and pick it up` → `pick_and_place`).
+     - Detects ambiguous deictic commands (e.g., `"pick that up"` when `visible_object_count > 1` → `ParseStatus.AMBIGUOUS` with clarification prompt).
+     - If an optional external LLM backend is attached, `_try_llm_parse` enforces `_FORBIDDEN_MOTOR_KEYS` so an LLM can **never** emit raw joint angles, torques, or motor targets.
+  5. **Hardware Capability Validation & E-Stop Latch (`CommandValidator.validate`, `EmergencyStopController`):** Verifies required `target_object` / `destination`, filters `allowed_actions` (e.g., imitation mode allows `wave`, `raise_hand`, `greet`, `stop`, `cancel`), warns if `look_toward` runs on Unitree G1 (`has_actuated_head=false` → requires bounded waist-yaw torso assist), and checks `EmergencyStopController` (`STOP` latches until explicit operator confirmation via `reset(operator_confirmed=True)`).
+- **Exact Output:** `ParseResult` → `ValidationResult(valid: bool, command: TaskCommand | None, errors, warnings, requires_clarification: bool, clarification_prompt: str, is_emergency_interrupt: bool)`.
+
+---
+
+### Voice Stage V5: Execution Routing Across the 3 Entrypoints
+
+1. **Path A — Live Webcam Imitation + Background Voice Override (`uv run --no-sync humanoid-imitate --voice`):**
+   - *Files:* `src/imitation/voice_bridge.py` (`BackgroundVoiceListener`, `VoiceCommandOverrideController`), `src/imitation/app.py`.
+   - *How it runs:* `BackgroundVoiceListener` runs V1–V4 continuously on a daemon thread (`SoundDeviceAudioInput` → `EnergySpectralVAD` → `FasterWhisperRecognizer`), calling `VoiceCommandOverrideController.submit_transcription(...)` without blocking webcam FPS (`[v]` toggles mute, `[u]` unlocks latched E-stop).
+   - *Trajectory Blend (`apply_override(q_mimic, q_current)`):* When `wave`, `raise_hand`, or `greet` is accepted, `_eval_gesture()` uses C2 `_quintic` lift/return ramps and a `_raised_cosine_envelope` sinusoidal shoulder-roll + wrist-yaw oscillation on the commanded anatomical arm(s) (opening that side's Revo 5-finger hand), while uncommanded joints still follow live MediaPipe webcam imitation (`q_mimic`). Output `(q_desired (39,), voice_active, l_grip_ov, r_grip_ov)` flows through `AdaptiveTrajectoryGenerator` → `JointPDController` → `UnitreeG1Simulator` (all joint limits, jerk bounds, and self-collision checks remain active).
+2. **Path B — Standalone Voice + Vision + MuJoCo Dynamic Assistant (`uv run --no-sync python scripts/run_robot_assistant.py`):**
+   - *Files:* `src/task_manager/voice_session.py` (`VoiceAssistantSession`, `run_startup_checks`), `src/task_manager/executor.py` (`TaskExecutionManager`), `src/task_manager/state_machine.py` (`TaskStateMachine`), `src/task_manager/task_planner.py` (`plan_command_to_skill`), `src/skills/`.
+   - *How it runs:*
+     - Runs `run_startup_checks()` (verifying MuJoCo XML, Faster Whisper model, optional camera, and microphone).
+     - In `run_microphone_loop()`, calibrates `0.25 s` noise floor (`_calibrate_live_mic()`), keeps the optional MuJoCo preview responsive while idle (throttled `on_idle_tick` at `10 Hz` + `_render_preview` at `2 FPS` so `85 ms` renders never starve the `30 ms` mic queue), guards live poll timeouts against cutting off mid-speech, and flushes noise buffered during robot motion after each command.
+     - `process_transcription()` → `TaskExecutionManager.execute_transcription()` steps deterministically through the **15-state `TaskStateMachine`**: `IDLE → LISTENING → TRANSCRIBING → UNDERSTANDING → VALIDATING → OBSERVING → LOCALIZING → PLANNING → FEASIBILITY_CHECK → EXECUTING → VERIFYING → COMPLETED` (plus `FAILED`, `CANCELLED`, `EMERGENCY_STOP`).
+     - `plan_command_to_skill()` maps the symbolic `TaskCommand` onto `SkillRegistry` skills (`WaveSkill`, `RaiseHandSkill`, `GreetSkill`, and perception/manipulation skills) executed dynamically on `MuJoCoDynamicRobotBackend` (`mj_step`, physical robot hardware permanently disabled).
+3. **Path C — Voice-Only Diagnostic CLI (`uv run --no-sync python scripts/listen_and_transcribe.py`):**
+   - Runs `capture_audio_segments()` (`--mode push_to_talk`, `--mode continuous`, `--wav`, or `--text`) + `FasterWhisperRecognizer` + `NaturalLanguageCommandParser` + `CommandValidator` with **zero robot motion**, emitting a structured JSON audit (`capture`, `processing_latency_ms`, `segments`, `estop_state`).
+
+### Key Voice Configuration Reference (`config/voice.yaml`)
+
+| Parameter | Default | Role |
+|---|---|---|
+| `sample_rate_hz` / `chunk_duration_ms` | `16000` / `30` | Target DSP rate (`480` samples/chunk) |
+| `max_queue_chunks` | `256` | Non-blocking mic ring capacity (`~7.68 s`) |
+| `vad_highpass_cutoff_hz` | `100.0` | 2nd-order Butterworth rumble/DC cutoff |
+| `vad_energy_threshold` / `vad_min_snr_ratio` | `0.010` / `1.65` | Speech onset RMS & SNR gate above noise floor |
+| `vad_continuation_threshold_ratio` / `vad_continuation_snr_ratio` | `0.55` / `1.30` | Lower continuation hysteresis to preserve quiet syllables |
+| `vad_onset_confirm_chunks` | `3` | `90 ms` consecutive speech frames to reject short clicks |
+| `vad_pre_roll_ms` / `vad_post_roll_ms` | `150` / `150` | Padding around utterance start & tail |
+| `vad_min_speech_ms` / `vad_silence_hangover_ms` / `vad_max_utterance_s` | `250` / `900` / `8.0` | Segment min length, pause hangover, max clip |
+| `stt_model_size` / `stt_compute_type` / `stt_beam_size` | `models/whisper-tiny.en` / `int8` / `3` | Offline CPU Faster Whisper decoder settings |
+| `min_transcription_confidence` / `min_parse_confidence` | `0.60` / `0.60` | Minimum ASR & command confidence before execution (`STOP`/`CANCEL` exempt) |
+
+---
+
 ## Reproducible Benchmark Results
 
 ### A. End-to-End Video Demonstration & Dataset Curation (`Videos/input1.mp4`, 139 Frames)
@@ -102,10 +363,21 @@ Executed via `uv run humanoid-imitate --run-benchmark`:
 
 ## Quick Start & CLI Workflows
 
-### 1. Live Webcam Mimicking (Default)
+### 1. Live Webcam Mimicking (Default & With Opt-In Voice Commands)
 ```bash
+# Live webcam imitation only
 uv run humanoid-imitate
+
+# Live webcam imitation + background voice commands (wave, raise hand, greet, stop, cancel)
+uv run --no-sync humanoid-imitate --voice
+
+# Standalone Voice + Perception + MuJoCo Dynamic Assistant (text or microphone)
+uv run --no-sync python scripts/run_robot_assistant.py --mode simulation --input microphone --show
+
+# Voice-only diagnostic CLI (Mic/WAV/Text -> VAD -> Faster Whisper -> NLU -> Validation)
+uv run --no-sync python scripts/listen_and_transcribe.py --mode push_to_talk --duration-s 8 --device 20
 ```
+*(Use `--no-sync` with `uv run` when using voice features so `uv` keeps `faster-whisper` and `sounddevice` in `.venv`.)*
 
 ### 2. Record, Validate, Quality-Score & Export a Curated Demonstration Dataset
 ```bash
@@ -212,6 +484,8 @@ uv run humanoid-imitate \
 | `r` | **Start / Stop & Save** demonstration episode recording (`.npz` + `.meta.json`) |
 | `p` | **Pause / Resume** active episode recording (increments `paused_segments_count`) |
 | `x` | **Discard** active episode recording without writing to disk |
+| `v` | **Mute / Unmute** live voice microphone listener (when `--voice` is active) |
+| `u` | **Unlock E-STOP** after a voice `"Stop"` freeze (when `--voice` is active) |
 | `q` / `ESC` | Quit and print quantitative session evaluation summary |
 
 ---

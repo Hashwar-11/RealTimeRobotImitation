@@ -161,10 +161,12 @@ class NaturalLanguageCommandParser:
             raw_text = source.transcription.strip()
             stt_conf = float(source.confidence)
             is_complete = bool(source.is_complete)
+            stt_error = source.error
         else:
             raw_text = str(source).strip()
             stt_conf = 1.0
             is_complete = True
+            stt_error = None
 
         norm = _normalize_text(raw_text)
         if not norm:
@@ -172,7 +174,7 @@ class NaturalLanguageCommandParser:
                 status=ParseStatus.INCOMPLETE,
                 confidence=0.0,
                 clarification_prompt="I did not hear a clear command. Please repeat your instruction.",
-                reason="empty_transcription",
+                reason=f"transcription_error:{stt_error}" if stt_error else "empty_transcription",
                 raw_text=raw_text,
             )
 

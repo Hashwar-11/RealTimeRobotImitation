@@ -6,24 +6,32 @@ channels: 1
 chunk_duration_ms: 30
 device: null
 listening_mode: push_to_talk
-max_queue_chunks: 64
+max_queue_chunks: 256
 
 vad_backend: energy_spectral
-vad_energy_threshold: 0.015
+vad_energy_threshold: 0.010
 vad_min_speech_ms: 250
-vad_silence_hangover_ms: 450
+vad_silence_hangover_ms: 900
 vad_max_utterance_s: 8.0
+vad_min_snr_ratio: 1.65
+vad_continuation_threshold_ratio: 0.55
+vad_continuation_snr_ratio: 1.30
+vad_pre_roll_ms: 150
+vad_post_roll_ms: 150
+vad_onset_confirm_chunks: 3
+vad_highpass_cutoff_hz: 100.0
 silero_model_path: null
 
 stt_backend: faster_whisper
-stt_model_size: tiny.en
+stt_model_size: models/whisper-tiny.en
 stt_device: cpu
 stt_compute_type: int8
 stt_language: en
 stt_local_files_only: true
 stt_download_root: null
 stt_cpu_threads: 2
+stt_beam_size: 3
 
-min_transcription_confidence: 0.65
-min_parse_confidence: 0.70
+min_transcription_confidence: 0.60
+min_parse_confidence: 0.60
 has_actuated_head: false

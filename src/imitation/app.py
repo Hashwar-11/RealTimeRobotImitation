@@ -265,6 +265,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--height", type=int, default=480, help="Panel height.")
     parser.add_argument("--headless", action="store_true", help="Disable OpenCV live display window.")
     parser.add_argument(
+        "--voice",
+        action="store_true",
+        help="Enable live background voice command listener during webcam imitation (wave, raise hand, greet, stop, cancel).",
+    )
+    parser.add_argument(
+        "--voice-config",
+        type=Path,
+        default=Path("config/voice.yaml"),
+        help="Path to voice YAML config when `--voice` is enabled.",
+    )
+    parser.add_argument(
+        "--voice-device",
+        type=str,
+        default=None,
+        help="Microphone device index or name substring when `--voice` is enabled.",
+    )
+    parser.add_argument(
         "--max-frames",
         type=int,
         default=0,
@@ -907,6 +924,27 @@ def main(argv: list[str] | None = None) -> int:
     hand_diag = HandTrackingDiagnostics()
     feas_diag = RobotFeasibilityDiagnostics()
 
+    voice_override = None
+    voice_listener = None
+    if args.voice:
+        from imitation.voice_bridge import BackgroundVoiceListener, VoiceCommandOverrideController
+        from voice import VoiceConfig
+
+        vcfg_path = args.voice_config if args.voice_config.is_absolute() else (PROJECT_ROOT / args.voice_config)
+        vcfg = VoiceConfig.from_file(vcfg_path) if vcfg_path.exists() else VoiceConfig()
+        raw_vdev = args.voice_device.strip() if args.voice_device is not None else None
+        vdev_sel: int | str | None = int(raw_vdev) if (raw_vdev and raw_vdev.isdigit()) else raw_vdev
+        voice_override = VoiceCommandOverrideController(
+            joint_names=retargeter.joint_names,
+            neutral_q=init_q,
+            lower_limits=retargeter.lower_limits,
+            upper_limits=retargeter.upper_limits,
+            min_transcription_confidence=vcfg.min_transcription_confidence,
+            min_parse_confidence=vcfg.min_parse_confidence,
+        )
+        voice_listener = BackgroundVoiceListener(voice_override, vcfg, device=vdev_sel)
+        voice_listener.start()
+
     cap: cv2.VideoCapture | None = None
     live_reader: _LatestCameraReader | None = None
     tracker: PoseHandTracker | None = None
@@ -1104,14 +1142,28 @@ def main(argv: list[str] | None = None) -> int:
 
             # Stage 2: Feedback-Aware Adaptive Trajectory Generator & Safety Supervisor
             q_sim_curr, q_dot_sim_curr = sim.get_controlled_state(retargeter.qpos_indices)
+            eff_joint_conf = retarget_res.joint_confidence
+            eff_l_grip = retarget_res.left_grip_ratio
+            eff_r_grip = retarget_res.right_grip_ratio
+            eff_occlusion = obs.occlusion_warning
+            if voice_override is not None:
+                q_desired, voice_active, l_ov, r_ov = voice_override.apply_override(q_desired, q_sim_curr)
+                if voice_active:
+                    eff_joint_conf = np.ones_like(q_desired)
+                    eff_occlusion = False
+                    if l_ov is not None:
+                        eff_l_grip = l_ov
+                    if r_ov is not None:
+                        eff_r_grip = r_ov
+
             traj_res = traj_gen.step(
                 q_desired,
                 timestamp=timestamp,
-                confidence=retarget_res.joint_confidence,
+                confidence=eff_joint_conf,
                 q_actual=q_sim_curr,
                 v_actual=q_dot_sim_curr,
                 ik_error_m=retarget_res.ik_position_error_m,
-                occlusion_warning=obs.occlusion_warning,
+                occlusion_warning=eff_occlusion,
             )
 
             # Stage 3: Feedback-Aware Closed-Loop PD + Velocity Feedforward Controller
@@ -1135,8 +1187,8 @@ def main(argv: list[str] | None = None) -> int:
                 lower_body_q_values=retarget_res.q_lower_body,
                 pelvis_z_offset=retarget_res.pelvis_z_offset,
                 pelvis_xy_offset=retarget_res.pelvis_xy_offset,
-                left_grip_ratio=retarget_res.left_grip_ratio,
-                right_grip_ratio=retarget_res.right_grip_ratio,
+                left_grip_ratio=eff_l_grip,
+                right_grip_ratio=eff_r_grip,
                 enforce_collision_guard=True,
             )
             robot_bgr: np.ndarray | None = None
@@ -1254,6 +1306,10 @@ def main(argv: list[str] | None = None) -> int:
 
             if needs_render and robot_bgr is not None:
                 human_vis = draw_skeleton_overlay(frame_bgr, obs)
+                display_banner = recording_feedback_banner
+                if voice_listener is not None:
+                    v_banner = voice_listener.hud_banner()
+                    display_banner = f"{display_banner} | {v_banner}" if display_banner else v_banner
                 composed = compose_side_by_side(
                     human_vis,
                     robot_bgr,
@@ -1262,7 +1318,7 @@ def main(argv: list[str] | None = None) -> int:
                     mirror_robot=retargeter.mirror_robot,
                     recording=is_recording,
                     stereo_ego_bgr=cached_stereo_ego if show_ego_pip else None,
-                    recording_feedback_banner=recording_feedback_banner,
+                    recording_feedback_banner=display_banner,
                 )
 
                 if args.output_video is not None:
@@ -1326,9 +1382,17 @@ def main(argv: list[str] | None = None) -> int:
                         is_recording = False
                         recording_feedback_banner = "[RECORDING DISCARDED - RETRY] Press [r] to start a new demonstration."
                         print("[Recording Discarded]")
+                    elif key == ord("v") and voice_listener is not None:
+                        muted_now = voice_listener.toggle_mute()
+                        print(f"[VOICE] {'Muted' if muted_now else 'Unmuted'}")
+                    elif key == ord("u") and voice_override is not None:
+                        voice_override.unlock_estop(operator_confirmed=True)
+                        print("[VOICE] E-STOP unlocked by operator")
 
             frame_idx += 1
     finally:
+        if voice_listener is not None:
+            voice_listener.stop()
         if video_writer is not None:
             video_writer.release()
         if live_reader is not None:

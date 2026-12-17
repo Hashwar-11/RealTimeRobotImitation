@@ -19,9 +19,9 @@ from safety import EmergencyStopController
 from voice import (
     SoundDeviceAudioInput,
     TranscriptionResult,
-    VADConfig,
     VoiceConfig,
     WavFileAudioInput,
+    capture_audio_segments,
     create_speech_recognizer,
     create_vad,
 )
@@ -92,13 +92,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0
 
-    vad_cfg = VADConfig(
-        sample_rate_hz=cfg.sample_rate_hz,
-        energy_threshold=cfg.vad_energy_threshold,
-        min_speech_ms=cfg.vad_min_speech_ms,
-        silence_hangover_ms=cfg.vad_silence_hangover_ms,
-        max_utterance_s=cfg.vad_max_utterance_s,
-    )
+    vad_cfg = cfg.to_vad_config()
     vad = create_vad(cfg.vad_backend, config=vad_cfg, silero_model_path=cfg.silero_model_path)
     recognizer = create_speech_recognizer(
         cfg.stt_backend,
@@ -109,55 +103,57 @@ def main(argv: list[str] | None = None) -> int:
         local_files_only=cfg.stt_local_files_only,
         download_root=cfg.stt_download_root,
         cpu_threads=cfg.stt_cpu_threads,
+        beam_size=cfg.stt_beam_size,
     )
     parser = NaturalLanguageCommandParser(min_transcription_confidence=cfg.min_transcription_confidence)
     validator = CommandValidator(min_confidence=cfg.min_parse_confidence, has_actuated_head=cfg.has_actuated_head)
 
+    t_pipeline0 = time.perf_counter()
     if args.wav is not None:
         src = WavFileAudioInput(args.wav, chunk_duration_ms=cfg.chunk_duration_ms)
-        src.start()
-        segments = []
-        while True:
-            chunk = src.read_chunk()
-            if chunk is None:
-                break
-            _, seg = vad.process_chunk(chunk)
-            if seg is not None:
-                segments.append(seg)
-        tail = vad.flush()
-        if tail is not None:
-            segments.append(tail)
-        src.stop()
+        report = capture_audio_segments(
+            src,
+            vad,
+            mode="push_to_talk",
+            duration_s=None,
+        )
     else:
         mode = args.mode or cfg.listening_mode
-        dev_sel: int | str | None = int(args.device) if (args.device and args.device.isdigit()) else args.device
+        raw_dev = args.device.strip() if args.device is not None else None
+        dev_sel: int | str | None = int(raw_dev) if (raw_dev and raw_dev.isdigit()) else raw_dev
+        selected_device = dev_sel if dev_sel is not None else cfg.device
         mic = SoundDeviceAudioInput(
             sample_rate_hz=cfg.sample_rate_hz,
             chunk_duration_ms=cfg.chunk_duration_ms,
-            device=dev_sel if dev_sel is not None else cfg.device,
+            device=selected_device,
             max_queue_chunks=cfg.max_queue_chunks,
         )
-        segments = []
-        mic.start()
-        t0 = time.monotonic()
-        try:
-            while (time.monotonic() - t0) < float(args.duration_s):
-                chunk = mic.read_chunk(timeout_s=0.1)
-                if chunk is None:
-                    continue
-                _, seg = vad.process_chunk(chunk)
-                if seg is not None:
-                    segments.append(seg)
-                    if mode == "push_to_talk":
-                        break
-            tail = vad.flush()
-            if tail is not None:
-                segments.append(tail)
-        finally:
-            mic.stop()
+        print(
+            f"[voice] Calibrating microphone device={selected_device!r}...",
+            file=sys.stderr,
+            flush=True,
+        )
+        report = capture_audio_segments(
+            mic,
+            vad,
+            mode=mode,
+            duration_s=float(args.duration_s),
+            on_ready=lambda nf: print(
+                f"[voice] Listening on device={selected_device!r} mode={mode} "
+                f"duration={float(args.duration_s):.1f}s (noise_floor={nf:.4f}) — SPEAK NOW.",
+                file=sys.stderr,
+                flush=True,
+            ),
+        )
+        print(
+            f"[voice] Capture finished ({report.captured_duration_s:.2f}s, "
+            f"{len(report.segments)} segment(s)). Transcribing...",
+            file=sys.stderr,
+            flush=True,
+        )
 
     results = []
-    for seg in segments:
+    for seg in report.segments:
         stt = recognizer.transcribe(seg.audio, seg.sample_rate_hz, is_complete=seg.is_complete)
         p_res = parser.parse(stt)
         v_res = validator.validate(p_res)
@@ -169,14 +165,29 @@ def main(argv: list[str] | None = None) -> int:
         results.append(
             {
                 "segment_duration_s": round(seg.duration_s, 3),
+                "segment_start_s": round(seg.start_s, 3),
+                "segment_end_s": round(seg.end_s, 3),
                 "segment_complete": seg.is_complete,
+                "segment_peak_rms": round(seg.peak_rms, 6),
+                "segment_snr_db": round(seg.snr_db, 2),
                 "transcription": stt.to_dict(),
                 "parse": p_res.to_dict(),
                 "validation": v_res.to_dict(),
             }
         )
 
-    print(json.dumps({"segments": results, "estop_state": asdict(estop.state())}, indent=2))
+    processing_latency_ms = round((time.perf_counter() - t_pipeline0) * 1000.0, 2)
+    print(
+        json.dumps(
+            {
+                "capture": report.to_dict(),
+                "processing_latency_ms": processing_latency_ms,
+                "segments": results,
+                "estop_state": asdict(estop.state()),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 

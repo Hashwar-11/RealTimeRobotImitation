@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from voice.vad import VADConfig
+
 
 def _parse_scalar(raw: str) -> Any:
     val = raw.strip()
@@ -87,6 +89,13 @@ class VoiceConfig:
     vad_min_speech_ms: int = 250
     vad_silence_hangover_ms: int = 450
     vad_max_utterance_s: float = 8.0
+    vad_min_snr_ratio: float = 2.0
+    vad_continuation_threshold_ratio: float = 0.60
+    vad_continuation_snr_ratio: float = 1.45
+    vad_pre_roll_ms: int = 60
+    vad_post_roll_ms: int = 60
+    vad_onset_confirm_chunks: int = 3
+    vad_highpass_cutoff_hz: float = 100.0
     silero_model_path: str | None = None
 
     stt_backend: str = "faster_whisper"
@@ -97,6 +106,7 @@ class VoiceConfig:
     stt_local_files_only: bool = True
     stt_download_root: str | None = None
     stt_cpu_threads: int = 2
+    stt_beam_size: int = 2
 
     min_transcription_confidence: float = 0.65
     min_parse_confidence: float = 0.70
@@ -126,6 +136,22 @@ class VoiceConfig:
         data = _load_flat_yaml_or_json(p.read_text(encoding="utf-8"), p.suffix)
         valid_fields = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
         return cls(**valid_fields)
+
+    def to_vad_config(self) -> VADConfig:
+        return VADConfig(
+            sample_rate_hz=self.sample_rate_hz,
+            energy_threshold=self.vad_energy_threshold,
+            min_speech_ms=self.vad_min_speech_ms,
+            silence_hangover_ms=self.vad_silence_hangover_ms,
+            max_utterance_s=self.vad_max_utterance_s,
+            min_snr_ratio=self.vad_min_snr_ratio,
+            continuation_threshold_ratio=self.vad_continuation_threshold_ratio,
+            continuation_snr_ratio=self.vad_continuation_snr_ratio,
+            pre_roll_ms=self.vad_pre_roll_ms,
+            post_roll_ms=self.vad_post_roll_ms,
+            onset_confirm_chunks=self.vad_onset_confirm_chunks,
+            highpass_cutoff_hz=self.vad_highpass_cutoff_hz,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
