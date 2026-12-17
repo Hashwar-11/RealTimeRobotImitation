@@ -86,6 +86,18 @@ obs = tracker.process(frame_bgr, timestamp_ms=int(timestamp * 1000.0), mirrored=
 retarget_res = retargeter.retarget(obs)
 ```
 
+### Built-In Libraries vs. Custom Algorithms
+
+| Pipeline Component | Built-In Package / Pretrained Model | What We Implemented in `src/` |
+|---|---|---|
+| **Camera Capture** | `opencv-python` (`cv2.VideoCapture`, `cv2.flip`) | `_LatestCameraReader` (`src/imitation/app.py`) drops buffered frames for low latency |
+| **Raw Landmark Detection** | Google `mediapipe` (`PoseLandmarker` + `HandLandmarker`) | Calls `.detect_for_video()` inside `PoseHandTracker.process()` (`src/imitation/perception.py`) |
+| **Middle Bridge (Cleaning Points)** | *No built-in library* (`numpy` math) | **`OneEuroFilter.filter()`** (`src/imitation/filters.py`), **`_enforce_anatomical_consistency_and_outlier_gate()`**, **`_HandIdentityTracker`**, **`_HandStabilizer`**, **`compute_palm_basis_3d()`** |
+| **Retargeting & Finger Bending** | *No built-in retargeting library* (`mujoco.mj_jacBody` + `np.linalg.svd`) | **`_joint_bend_angle()`** (2-vector dot product + `arccos`), **`_finger_curl_pair()`**, **`_compute_revo_5finger_hand_joints()`**, **SVD Damped Least-Squares IK**, **`_smooth_hand_update()`**, **`_HandContinuityStateMachine`** |
+| **Trajectory Safety & PD Control** | *No built-in controller library* | `AdaptiveTrajectoryGenerator`, `SafetySupervisor`, analytical `JointPDController` |
+| **Physics Simulation** | DeepMind `mujoco` (`mj_kinematics`, `mj_collision`, `mj_contactForce`, `mj_step`) | `UnitreeG1Simulator` (`src/imitation/sim.py`) & `MuJoCoDynamicRobotBackend` (`src/robot/mujoco_dynamic_backend.py`) |
+| **Voice Stack & Storage** | `sounddevice`, `scipy.signal`, offline `faster-whisper` (`models/whisper-tiny.en`), `np.savez_compressed` | `EnergySpectralVAD`, `capture_audio_segments()`, `NaturalLanguageCommandParser`, `CommandValidator`, `EmergencyStopController`, `VoiceCommandOverrideController`, Schema v2.0 `TrajectoryRecorder` / `EpisodeValidator` |
+
 ### Overview Dataflow Summary
 
 | Stage | Module & Main Function | Exact Input | Core Algorithm(s) | Exact Output |
@@ -118,7 +130,7 @@ retarget_res = retargeter.retarget(obs)
 - **Exact Functions & Algorithms Bridging Raw MediaPipe Output to Retargeting:**
   1. **Smooth Image-Border Confidence Weighting (`PoseHandTracker.process`)**: Computes `raw_conf = min(visibility, presence)` and multiplies by a smooth C1 border margin factor `border_weight` so landmarks near the frame edge fade smoothly instead of jumping.
   2. **`PoseHandTracker._enforce_anatomical_consistency_and_outlier_gate(raw_3d, pose_vis, dt)`**: Rejects pose spikes exceeding human physiological velocity (`4.2 m/s` body) and clamps arm bone lengths (`shoulder→elbow`, `elbow→wrist`, `shoulder→shoulder`) within `±20%` of an online EMA reference.
-  3. **`OneEuroFilter.filter(x, t)` (`src/imitation/filters.py`)**: Adaptive velocity-dependent low-pass filter applied independently to `pose_2d` and `cleaned_3d` (smooths stationary jitter while passing fast deliberate gestures with minimal lag).
+  3. **`OneEuroFilter.filter(x, t)` (`src/imitation/filters.py`) — Primary Smoothing Algorithm in the Middle**: Adaptive velocity-dependent low-pass filter (`cutoff = (min_cutoff + beta * |dx_hat|) * conf_scale`) applied independently to `pose_2d` and `cleaned_3d` — keeping stationary landmarks jitter-free at low velocity while automatically raising the cutoff during fast gestures for minimal phase lag, plus tracking `pose_uncertainty_m`.
   4. **`estimate_head_orientation(pose_3d, pose_2d, pose_vis)`**: Estimates `[yaw_rad, pitch_rad, roll_rad]` from nose/eyes/ears relative to shoulder midpoint, then filters via `_head_rpy_filter` (`OneEuroFilter`) into `HeadOrientationEstimate`.
   5. **`_HandIdentityTracker.assign(...)`** (with `_hand_bbox_2d` and `_bbox_iou`): Resolves whether each detected 21-landmark hand is anatomical `"left"` or `"right"` using MediaPipe handedness score, distance to pose wrists (`LEFT_WRIST`/`RIGHT_WRIST`), temporal continuity, and 2D bounding-box IoU overlap detection (`hands_overlapping`).
   6. **`_HandStabilizer.update_observed(...)` / `hold_current(...)`** (with `assess_hand_landmark_confidence`, `compute_palm_basis_3d`, `compute_finger_bend_angles_3d`): Rejects finger jumps (`> 2.8 m/s`), One-Euro filters the 21 3D hand landmarks, computes an orthonormal `(3, 3)` palm rotation frame `palm_basis = [x_fwd, y_lat, z_normal]`, and smoothly holds/decays hand state across brief detection gaps.
@@ -141,8 +153,11 @@ retarget_res = retargeter.retarget(obs)
      - Uses **SVD-based singularity detection (`np.linalg.svd`)** with adaptive Levenberg–Marquardt / Damped Least-Squares damping (`eff_damping`), posture/temporal regularization toward neutral and previous angles, and a **smooth cubic joint-limit barrier gradient** (`-k * norm_pos^3`).
   5. **3-DoF World-Frame Wrist Orientation IK (`_compute_target_hand_rotation`, `_estimate_wrist_angles_in_body_frame`, `_solve_wrist_orientation_ik`)**:
      - Builds target `3×3` hand rotation matrix `R_target` by fusing Pose arm/forearm/pinky/index cues with the 21-landmark Hand `palm_basis`, then runs 3-DoF DLS orientation IK on `[wrist_roll, wrist_pitch, wrist_yaw]` using `jacr` and rotation-matrix cross-product error (`0.5 * sum(R_curr[:, i] × R_target[:, i])`), plus deadband/rate-limited smoothing.
-  6. **22-DoF Revo 5-Finger Hand Retargeting (`_HandContinuityStateMachine.step` → `_compute_revo_5finger_hand_joints`, `_finger_curl_pair`, `compute_hand_grip_aperture_and_curls`)**:
-     - Maps each hand's 21 3D landmarks into **11 Revo finger DoF per hand (`22` total)**: `thumb_0/1/2` (opposition/CMC + flexion) and `index/middle/ring/pinky_0/1` (proximal + distal curl with flexor tendon coupling and neighbor-finger synergy), plus occlusion hold/release continuity.
+  6. **22-DoF Revo 5-Finger Hand Retargeting & Two-Vector Bend Math (`_joint_bend_angle`, `_finger_curl_pair`, `_compute_revo_5finger_hand_joints`, `_smooth_hand_update`, `_HandContinuityStateMachine`)**:
+     - **Two-Vector Angle Calculation (`_joint_bend_angle(a, b, c)`):** Builds normalized bone vectors `v1 = normalize(b - a)` and `v2 = normalize(c - b)` meeting at joint `b`, and computes `theta = math.acos(clip(np.dot(v1, v2), -1.0, 1.0))` (`0` = straight, `pi` = folded).
+     - **Long-Chord Blending (`_finger_curl_pair`):** Combines short inter-phalanx angles (`WRIST->MCP->PIP`, `MCP->PIP->DIP`, `PIP->DIP->TIP`) with scale-invariant **long-chord angles** (`WRIST->MCP->DIP`, `WRIST->MCP->TIP`, `MCP->PIP->TIP` — `2.5x–3.5x` longer spatial baselines) in weighted blends (`35/65` proximal `c0`, `30/70` distal `c1`) so `4.5 mm` single-camera depth noise cannot spike finger angles.
+     - **Tendon Coupling, Synergy & Thumb Opposition (`_compute_revo_5finger_hand_joints`):** Applies distal flexor tendon coupling (`0.78/0.22`, `0.75/0.25`), ring-middle-pinky synergy, multi-segment thumb chords, and `||THUMB_TIP - INDEX_MCP|| / palm_width` opposition to output **11 Revo joints per hand (`22` total)**.
+     - **Multi-Layer Hand Jitter Stabilization:** `_smooth_hand_update()` applies 3-step directional persistence (`|net_disp_3| / total_var_3`), reversal 3-tap median, cross-finger grasp coherence, adaptive deadband, and stride continuation; `_HandContinuityStateMachine.step()` holds safely across temporary occlusion (`<= 2.0 s`) and smooth-recovers over `0.25 s`. (Together with stabilizing `palm_basis` across `hand_stride=2` and fixing `JointPDController` finger velocity lead from `0.565 s` to `0.012 s`, stationary distal RMS drops `-69.0%` and wrist RMS `-90.9%`.)
   7. **Bimanual Coordination & Collision Safety (`_resolve_bimanual_fingertip_coordination_and_collision`, `get_fingertip_positions_world`, `_has_upper_body_self_collision`)**: Checks upper-body/hand self-collision in MuJoCo and prevents inter-hand penetration.
 - **Exact Output (`RetargetResult`):**
   - `q_controlled: np.ndarray` shape `(39,)` in radians, ordered as:
@@ -305,21 +320,22 @@ The voice stack converts raw microphone vibrations into typed, safety-validated 
 
 ---
 
-### Voice Stage V5: Execution Routing Across the 3 Entrypoints
+### Voice Stage V5: Exact Robot Movement Routing & Voice Storage
 
-1. **Path A — Live Webcam Imitation + Background Voice Override (`uv run --no-sync humanoid-imitate --voice`):**
-   - *Files:* `src/imitation/voice_bridge.py` (`BackgroundVoiceListener`, `VoiceCommandOverrideController`), `src/imitation/app.py`.
-   - *How it runs:* `BackgroundVoiceListener` runs V1–V4 continuously on a daemon thread (`SoundDeviceAudioInput` → `EnergySpectralVAD` → `FasterWhisperRecognizer`), calling `VoiceCommandOverrideController.submit_transcription(...)` without blocking webcam FPS (`[v]` toggles mute, `[u]` unlocks latched E-stop).
-   - *Trajectory Blend (`apply_override(q_mimic, q_current)`):* When `wave`, `raise_hand`, or `greet` is accepted, `_eval_gesture()` uses C2 `_quintic` lift/return ramps and a `_raised_cosine_envelope` sinusoidal shoulder-roll + wrist-yaw oscillation on the commanded anatomical arm(s) (opening that side's Revo 5-finger hand), while uncommanded joints still follow live MediaPipe webcam imitation (`q_mimic`). Output `(q_desired (39,), voice_active, l_grip_ov, r_grip_ov)` flows through `AdaptiveTrajectoryGenerator` → `JointPDController` → `UnitreeG1Simulator` (all joint limits, jerk bounds, and self-collision checks remain active).
-2. **Path B — Standalone Voice + Vision + MuJoCo Dynamic Assistant (`uv run --no-sync python scripts/run_robot_assistant.py`):**
-   - *Files:* `src/task_manager/voice_session.py` (`VoiceAssistantSession`, `run_startup_checks`), `src/task_manager/executor.py` (`TaskExecutionManager`), `src/task_manager/state_machine.py` (`TaskStateMachine`), `src/task_manager/task_planner.py` (`plan_command_to_skill`), `src/skills/`.
-   - *How it runs:*
-     - Runs `run_startup_checks()` (verifying MuJoCo XML, Faster Whisper model, optional camera, and microphone).
-     - In `run_microphone_loop()`, calibrates `0.25 s` noise floor (`_calibrate_live_mic()`), keeps the optional MuJoCo preview responsive while idle (throttled `on_idle_tick` at `10 Hz` + `_render_preview` at `2 FPS` so `85 ms` renders never starve the `30 ms` mic queue), guards live poll timeouts against cutting off mid-speech, and flushes noise buffered during robot motion after each command.
-     - `process_transcription()` → `TaskExecutionManager.execute_transcription()` steps deterministically through the **15-state `TaskStateMachine`**: `IDLE → LISTENING → TRANSCRIBING → UNDERSTANDING → VALIDATING → OBSERVING → LOCALIZING → PLANNING → FEASIBILITY_CHECK → EXECUTING → VERIFYING → COMPLETED` (plus `FAILED`, `CANCELLED`, `EMERGENCY_STOP`).
-     - `plan_command_to_skill()` maps the symbolic `TaskCommand` onto `SkillRegistry` skills (`WaveSkill`, `RaiseHandSkill`, `GreetSkill`, and perception/manipulation skills) executed dynamically on `MuJoCoDynamicRobotBackend` (`mj_step`, physical robot hardware permanently disabled).
-3. **Path C — Voice-Only Diagnostic CLI (`uv run --no-sync python scripts/listen_and_transcribe.py`):**
-   - Runs `capture_audio_segments()` (`--mode push_to_talk`, `--mode continuous`, `--wav`, or `--text`) + `FasterWhisperRecognizer` + `NaturalLanguageCommandParser` + `CommandValidator` with **zero robot motion**, emitting a structured JSON audit (`capture`, `processing_latency_ms`, `segments`, `estop_state`).
+**If you speak a voice command, which exact module moves the robot?** Once Stages **V1–V4** validate your speech into a `ValidationResult(command: TaskCommand)`, execution routes along **Path A**, **Path B**, or **Path C** depending on which command you launched:
+
+| Entrypoint Command | Exact Routing & Motion Chain | Supported Actions & Physics |
+|---|---|---|
+| **Path A (Webcam + Voice):**<br>`uv run --no-sync humanoid-imitate --voice` | `BackgroundVoiceListener` (daemon thread, V1–V4) → **`VoiceCommandOverrideController.submit_transcription()`** → **`apply_override(q_mimic, q_current)`** (`src/imitation/voice_bridge.py`) → `AdaptiveTrajectoryGenerator.step()` → `JointPDController.step()` → **`UnitreeG1Simulator.apply_controlled_joints()`** (`src/imitation/sim.py`) | Blends **`wave`**, **`raise_hand`**, **`greet`** onto the commanded arm (`_quintic` + `_raised_cosine_envelope`, opens Revo hand) while body keeps mimicking webcam; **`stop`** latches pose freeze (`[u]` unlocks); **`cancel`** aborts gesture. |
+| **Path B (Voice Assistant):**<br>`uv run --no-sync python scripts/run_robot_assistant.py --mode simulation --input microphone --device 20 --show` | `VoiceAssistantSession.run_microphone_loop()` (`src/task_manager/voice_session.py`) → `process_transcription()` → **`TaskExecutionManager.execute_transcription()`** (15-state `TaskStateMachine`) → **`plan_command_to_skill()`** (`src/task_manager/task_planner.py`) → **`SkillRegistry`** (`src/skills/`) → **`MuJoCoDynamicRobotBackend`** (`src/robot/mujoco_dynamic_backend.py`) | Drives **15 actions** (`WaveSkill`, `RaiseHandSkill`, `GreetSkill`, `FindObjectSkill`, `PointSkill`, `ReachObjectSkill`, `GraspObjectSkill`, `LiftObjectSkill`, `MoveObjectSkill`, `PlaceObjectSkill`, `PickAndPlaceSkill`, `ReleaseObjectSkill`, `stop`, `cancel`) with full `mj_step` dynamics. (`UnitreeG1HardwareBackend` remains disabled.) |
+| **Path C (Diagnostic CLI):**<br>`uv run --no-sync python scripts/listen_and_transcribe.py` | `capture_audio_segments()` + `FasterWhisperRecognizer` + `NaturalLanguageCommandParser` + `CommandValidator` | Outputs JSON audit (`capture`, `processing_latency_ms`, `segments`, `estop_state`) with **zero robot motion**. |
+
+- **Path B Live Loop & Idle Preview (`scripts/run_robot_assistant.py` & `src/task_manager/voice_session.py`):** Runs `run_startup_checks()` on startup, calibrates `0.25 s` noise floor (`_calibrate_live_mic()`), keeps the optional `--show` MuJoCo window responsive while idle via `10 Hz` `on_idle_tick` and `2 FPS` `_render_preview` throttling (preventing `~85 ms` renders from starving the `30 ms` mic queue), guards poll timeouts against splitting live speech, and flushes motion noise after each execution.
+- **How Voice Models, Settings, Audio & Logs Are Stored:**
+  - **ASR Model Weights:** Stored offline in `models/whisper-tiny.en/` (`model.bin` `73 MB` tracked via **Git LFS**, alongside `config.json`, `tokenizer.json`, `vocabulary.txt`).
+  - **Configuration:** Stored in `config/voice.yaml` (loaded by `VoiceConfig.from_file()`).
+  - **Live Microphone Audio:** Held **ephemerally in RAM** inside `SoundDeviceAudioInput`'s bounded `queue.Queue(maxsize=256)` (`~7.68 s`) and discarded after decoding; offline audio replay uses `.wav` files via `WavFileAudioInput`.
+  - **Command Execution Audit Logs:** Recorded in `TaskRecord` dataclasses (`TaskExecutionManager._history`) and exported as structured JSON (`--log-file` or CLI stdout).
 
 ### Key Voice Configuration Reference (`config/voice.yaml`)
 
